@@ -1,0 +1,13 @@
+Package: outsy
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Nitish <hello@niti.life>
+Homepage: https://outsy.niti.life
+Section: net
+Priority: optional
+Depends: libc6 (>= @GLIBC@), libgcc-s1, systemd, nftables, iproute2
+Recommends: systemd-resolved
+Description: Reach specific devices on networks you run
+ Outsy connects explicitly shared LANs and roaming clients with site-qualified
+ DNS and per-service authorization. Post-quantum hybrid key agreement only.
+ Self-hosted: no vendor account, hosted API or public DNS needed.

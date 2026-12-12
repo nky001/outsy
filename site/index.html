@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Outsy: reach one device on another network, not the whole network</title>
+<meta name="description" content="Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.">
+<link rel="canonical" href="https://outsy.niti.life/">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+<meta name="author" content="Nitish">
+<link rel="author" href="https://niti.life">
+<meta name="theme-color" content="#dfe5ec" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1b2638" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Outsy">
+<meta property="og:title" content="Outsy: reach one device on another network, not the whole network">
+<meta property="og:description" content="Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.">
+<meta property="og:url" content="https://outsy.niti.life/">
+<meta property="og:image" content="https://outsy.niti.life/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Two doors with the same number plate, 192.168.1.50. One of them is open.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Outsy in plain text">
+<link rel="preload" href="/assets/fonts/barlow-semi-condensed-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/barlow-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/site.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://niti.life/#person","name":"Nitish","url":"https://niti.life","email":"mailto:hello@niti.life"},{"@type":"WebSite","@id":"https://outsy.niti.life/#site","url":"https://outsy.niti.life/","name":"Outsy","description":"Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.","inLanguage":"en","publisher":{"@id":"https://niti.life/#person"}},{"@type":"SoftwareApplication","@id":"https://outsy.niti.life/#app","name":"Outsy","url":"https://outsy.niti.life/","description":"Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.","applicationCategory":"NetworkingApplication","operatingSystem":"Linux; Windows (command line)","softwareVersion":"0.1.0","datePublished":"2026-12-12","license":"https://opensource.org/license/mit","programmingLanguage":"Rust","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@id":"https://niti.life/#person"},"image":"https://outsy.niti.life/assets/og.png","softwareHelp":{"@type":"CreativeWork","url":"https://outsy.niti.life/quickstart/"},"featureList":["Connect sites with identical IP ranges","Per-service access rules","Access that expires by itself, even offline","Preview of who gains or loses access before signing","Guardrails that block signing unsafe policy","Post-quantum hybrid key agreement (X25519MLKEM768)","Self-hosted coordinator and relay"]},{"@type":"FAQPage","@id":"https://outsy.niti.life/#faq","mainEntity":[{"@type":"Question","name":"What is Outsy?","acceptedAnswer":{"@type":"Answer","text":"Outsy is a free, self-hosted tool for reaching specific devices and services on networks you run, such as a printer at home or a camera in a workshop. It connects a laptop to a site, or one site to another, and allows only the services you have granted. It is written in Rust and licensed under MIT or Apache-2.0."}},{"@type":"Question","name":"Can I connect two sites that both use 192.168.1.0/24?","acceptedAnswer":{"@type":"Answer","text":"Yes. Outsy gives every shared network its own range of addresses and its own names, so printer.home and printer.workshop can both be 192.168.1.50 on their own networks. Neither site has to renumber, and you can use both at the same time."}},{"@type":"Question","name":"How is it different from WireGuard?","acceptedAnswer":{"@type":"Answer","text":"WireGuard is a fast, small encrypted tunnel, and you manage keys, addresses and firewall rules around it. Outsy adds those parts: named services, per-service access, access that expires, overlapping addresses and an explanation when something fails. WireGuard runs in the kernel and is faster on a local link."}},{"@type":"Question","name":"How is it different from Tailscale?","acceptedAnswer":{"@type":"Answer","text":"Tailscale is a hosted service with apps for every major platform, and it is the easier choice for most teams. Outsy has no hosted part: policy is signed with a key that stays on your own machine, and the servers in the middle cannot grant access. Outsy nodes run on Linux only."}},{"@type":"Question","name":"Does temporary access still end if the server is offline?","acceptedAnswer":{"@type":"Answer","text":"Yes. The end time is inside the signed policy, and every node checks it with a clock that does not move when someone changes the system time. Open connections are cut at the same moment."}},{"@type":"Question","name":"Is Outsy post-quantum secure?","acceptedAnswer":{"@type":"Answer","text":"Key agreement is. Every connection uses X25519MLKEM768, and a peer that offers only classical key agreement is refused. Device certificates and policy signatures still use classical algorithms, ECDSA P-256 and Ed25519. Those protect against impersonation today and cannot be broken later to read recorded traffic."}},{"@type":"Question","name":"Does it run on Windows, macOS or phones?","acceptedAnswer":{"@type":"Answer","text":"Nodes run on Linux, on Intel and ARM machines. The command line that manages the network also builds for Windows, and a Windows machine can run a node inside WSL2. There are no macOS or phone apps."}},{"@type":"Question","name":"Has it been audited?","acceptedAnswer":{"@type":"Answer","text":"No independent security audit has been done. The test suite runs the real programs in isolated networks and covers revocation, expiry, rollback, relay outages and refused connections. Weigh that before you use it for anything critical."}}]}]}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap top">
+  <a class="brand" href="/"><img src="/assets/icon.svg" alt="" width="34" height="34">Outsy</a>
+  <a href="/#how">How it works</a>
+  <a href="/quickstart/">Quick start</a>
+  <a href="/#install">Install</a>
+  <a href="/#questions">Questions</a>
+</header>
+<main id="main">
+<div class="wrap hero">
+  <h1>Two buildings can share an address. You still get the right door.</h1>
+  <p>Outsy lets you reach one printer, camera or server on another network without joining the whole network. It works when both places use the same IP range, and you run every part of it yourself.</p>
+  <div class="go"><a class="plate-btn" href="/quickstart/">Set up your first site</a><a href="#install">See install options</a></div>
+</div>
+
+<div class="street"><div class="wrap">
+  <form id="ask" class="ask">
+    <fieldset><legend>Who is knocking</legend><div class="pick">
+      <label><input type="radio" name="who" value="family"><span>Family</span></label>
+      <label><input type="radio" name="who" value="contractor" checked><span>Contractor, for 2 hours</span></label>
+      <label><input type="radio" name="who" value="guest"><span>Guest</span></label></div></fieldset>
+    <div><label class="name" for="hours" id="clock">Right now</label><input type="range" id="hours" name="hours" min="0" max="240" step="15" value="30"></div>
+    <fieldset><legend>Coordinator</legend><div class="pick">
+      <label><input type="radio" name="server" value="on" checked><span>Online</span></label>
+      <label><input type="radio" name="server" value="off"><span>Offline</span></label></div></fieldset>
+  </form>
+  <div class="houses" role="group" aria-label="Choose a door">
+      <button type="button" class="house" data-site="home" aria-pressed="false">
+        <b>printer.home</b>
+        <svg viewBox="0 0 320 250" aria-hidden="true"><path class="roof" d="M8 34 160 4l152 30v8H8z"/><rect class="brick" x="22" y="40" width="276" height="203"/>
+          <rect class="inside" x="118" y="104" width="84" height="130"/>
+          <path d="M140 234v-34h40v34zM146 200v-14h28v14zM150 213h20" fill="#fff" stroke="#15233b" stroke-width="3"/>
+          <g class="leaf"><rect x="118" y="104" width="84" height="130" fill="inherit"/><circle class="knob" cx="189" cy="172" r="4.5"/></g>
+          <rect x="62" y="46" width="196" height="44" rx="7" fill="var(--enamel)"/><rect x="66" y="50" width="188" height="36" rx="4.5" fill="none" stroke="#fff" stroke-width="2"/>
+          <text class="num" x="160" y="77" text-anchor="middle">192.168.1.50</text>
+          <rect class="step" x="100" y="234" width="120" height="9"/>
+        </svg>
+      </button>
+      <button type="button" class="house" data-site="workshop" aria-pressed="false">
+        <b>printer.workshop</b>
+        <svg viewBox="0 0 320 250" aria-hidden="true"><path class="roof" d="M14 40V8l74 26V8l74 26V8l74 26V8l74 32z"/><rect class="brick" x="14" y="40" width="296" height="203"/>
+          <rect class="inside" x="118" y="104" width="84" height="130"/>
+          <path d="M140 234v-34h40v34zM146 200v-14h28v14zM150 213h20" fill="#fff" stroke="#15233b" stroke-width="3"/>
+          <g class="leaf"><rect x="118" y="104" width="84" height="130" fill="inherit"/><circle class="knob" cx="189" cy="172" r="4.5"/></g>
+          <rect x="62" y="46" width="196" height="44" rx="7" fill="var(--enamel)"/><rect x="66" y="50" width="188" height="36" rx="4.5" fill="none" stroke="#fff" stroke-width="2"/>
+          <text class="num" x="160" y="77" text-anchor="middle">192.168.1.50</text>
+          <rect class="step" x="100" y="234" width="120" height="9"/>
+        </svg>
+      </button>
+  </div>
+  <div id="told" class="told yes" role="status"><strong>Opens</strong><span>Connected to printer.workshop. Choose a person, a door and a time to try the rules.</span></div>
+</div></div>
+
+<section><div class="wrap split">
+  <div><h2>See who gets in before you sign</h2>
+  <p class="lead">Every change to access is a draft until you sign it. Outsy first tells you, in plain words, who would gain or lose what.</p>
+  <p class="lead">Guardrails go further. Say what must never be possible, and any policy that would allow it cannot be signed, whoever wrote it.</p></div>
+  <pre class="term" tabindex="0"><code><span class="c">$ outsy grant add --to group:contractors --action connect \
+    --site workshop --service printer --for 2h</span>
+grant g2 added; it ends by itself in 2h, counted from now
+
+<span class="c">$ outsy policy diff</span>
+<span class="g">  + group:contractors can connect to printer.workshop (tcp 9100)</span>
+access: 1 gained, 0 lost
+
+<span class="c">$ outsy guard add --never group:contractors --site home</span>
+<span class="d"># later, someone adds a rule for the home printer</span>
+
+<span class="c">$ outsy policy sign</span>
+<span class="r">not signed: this policy breaks a guard
+  guard guard1: group:contractors could connect to
+  printer.home through rule g3</span></code></pre>
+</div></section>
+
+<section class="alt"><div class="wrap">
+  <h2>What happens when something goes wrong</h2>
+  <dl class="cases"><div><dt>A contractor’s job is over</dt><dd>Their grant had an end time, so it already stopped working. Nobody had to remember to remove it.</dd></div><div><dt>A laptop is stolen</dt><dd>Run <code>outsy revoke laptop</code>, sign and publish. Nodes drop it as soon as they get the new policy. A later rollback never lets it back in.</dd></div><div><dt>Someone writes a dangerous rule</dt><dd>If it breaks a guardrail, Outsy refuses to sign the policy and names the rule at fault.</dd></div><div><dt>The coordinator goes down</dt><dd>Connected sites keep working until their policy lease ends, 24 hours unless you choose otherwise. After that they stop forwarding rather than guess.</dd></div><div><dt>The relay is broken into</dt><dd>It only ever held encrypted traffic it has no key for. It cannot read or change what passes through.</dd></div><div><dt>It just does not connect</dt><dd>Run <code>outsy explain printer.home</code>. It goes through each check in order, stops at the one that failed and tells you what to do.</dd></div></dl>
+</div></section>
+
+<section id="how"><div class="wrap">
+  <h2>The key stays with you</h2>
+  <p class="lead">You write and sign the rules on your own machine. The coordinator hands them out and the relay passes traffic along, but neither one can let anybody in.</p>
+  <div class="scroll"><svg class="draw" viewBox="0 0 1040 402" role="img" aria-label="The operator signs policy and publishes it to the coordinator, which hands it to each node. A laptop connects to the home gateway directly, or through the relay when a direct path is not possible. The gateway forwards only granted services to devices on its network.">
+    <path class="l" d="M250 75H395M555 120 760 240M460 120 190 240" stroke-dasharray="7 6"/>
+    <path class="p" d="M240 280H740"/><path class="l" d="M240 310C330 372 360 372 420 372M620 372C680 372 700 350 745 318"/><path class="p" d="M930 280H960"/>
+    <rect class="box key" x="20" y="35" width="230" height="80" rx="7"/><text class="onkey" x="42" y="70">Your machine</text><text class="onkey small" x="42" y="94">writes and signs the rules</text>
+    <rect class="box" x="395" y="35" width="230" height="85" rx="7"/><text x="417" y="71">Coordinator</text><text class="small" x="417" y="95">hands out signed rules</text>
+    <rect class="box" x="40" y="240" width="200" height="80" rx="7"/><text x="62" y="275">Laptop</text><text class="small" x="62" y="299">checks every packet</text>
+    <rect class="box" x="740" y="240" width="190" height="80" rx="7"/><text x="762" y="275">Home gateway</text><text class="small" x="762" y="299">checks them again</text>
+    <rect class="box" x="420" y="340" width="200" height="56" rx="7"/><text x="442" y="374">Relay, if needed</text>
+    <text class="small" x="960" y="262">printer</text><circle cx="975" cy="280" r="13" fill="var(--enamel)"/>
+    <rect x="385" y="246" width="240" height="26" fill="var(--wall)"/><text x="505" y="266" text-anchor="middle">encrypted end to end</text>
+  </svg></div>
+  <p class="after">Dashed lines carry rules. Solid lines carry traffic, which uses X25519MLKEM768 key agreement so that recordings made today stay private if quantum computers arrive later.</p>
+</div></section>
+
+<section class="alt" id="install"><div class="wrap">
+  <h2>Install</h2>
+  <p class="lead">Run <code>outsy</code> in a terminal and it walks you through the rest.</p>
+  <div class="tabs" role="tablist" aria-label="Package"><button type="button" role="tab" id="t-npm" aria-controls="p-npm" aria-selected="true">npm</button><button type="button" role="tab" id="t-pip" aria-controls="p-pip" aria-selected="false">pip</button><button type="button" role="tab" id="t-cargo" aria-controls="p-cargo" aria-selected="false">Cargo</button><button type="button" role="tab" id="t-deb" aria-controls="p-deb" aria-selected="false">Debian and Ubuntu</button><button type="button" role="tab" id="t-rpm" aria-controls="p-rpm" aria-selected="false">Fedora and RHEL</button></div>
+  <div role="tabpanel" id="p-npm" aria-labelledby="t-npm"><pre class="term" tabindex="0"><code>npx outsy</code></pre><p class="after">Runs the setup guide. Use <code>npm install -g outsy</code> to keep it. Linux and Windows.</p></div><div role="tabpanel" id="p-pip" aria-labelledby="t-pip"><pre class="term" tabindex="0"><code>pip install outsy
+outsy</code></pre><p class="after">A ready-built program in a wheel, with nothing to compile. Linux and Windows.</p></div><div role="tabpanel" id="p-cargo" aria-labelledby="t-cargo"><pre class="term" tabindex="0"><code>cargo install outsy
+outsy</code></pre><p class="after">Builds from source. Needs Rust 1.89 or newer and CMake.</p></div><div role="tabpanel" id="p-deb" aria-labelledby="t-deb"><pre class="term" tabindex="0"><code>curl -LO https://outsy.niti.life/download/outsy_0.1.0_amd64.deb
+sudo apt install ./outsy_0.1.0_amd64.deb</code></pre><p class="after">Use this for machines that stay connected: it includes the services. On ARM, replace <code>amd64</code> with <code>arm64</code>. Check the file against <a href="/download/SHA256SUMS">the published checksums</a>.</p></div><div role="tabpanel" id="p-rpm" aria-labelledby="t-rpm"><pre class="term" tabindex="0"><code>sudo dnf install https://outsy.niti.life/download/outsy-0.1.0-1.x86_64.rpm</code></pre><p class="after">Includes the services. On ARM, replace <code>x86_64</code> with <code>aarch64</code>.</p></div>
+</div></section>
+
+<section><div class="wrap split">
+  <div><h2>How fast it is</h2><p class="lead">Outsy keeps up with WireGuard over long distances. On a fast local link WireGuard, which runs inside the kernel, is about twice as quick.</p></div>
+  <div class="scroll" style="margin-top:0"><table><thead><tr><th>Path</th><th>Outsy</th><th>WireGuard</th></tr></thead><tbody>
+  <tr><td>Local network</td><td>117 to 143 Mbit/s</td><td>303 Mbit/s</td></tr>
+  <tr><td>50 ms away</td><td>158 to 207 Mbit/s</td><td>214 Mbit/s</td></tr>
+  <tr><td>50 ms away, losing packets</td><td>28 Mbit/s</td><td>23 Mbit/s</td></tr></tbody></table>
+  <p class="after">Four TCP streams for six seconds between isolated networks on one laptop. Useful for comparing the two, not for predicting your hardware.</p></div>
+</div></section>
+
+<section class="alt"><div class="wrap">
+  <h2>When to choose something else</h2>
+  <ul class="list">
+    <li>You need phone or Mac apps, or you would rather not run a server. Use Tailscale or a similar hosted service.</li>
+    <li>You want the highest speed between two machines and nothing more. Use WireGuard directly.</li>
+    <li>You need software with an independent security audit behind it. Outsy does not have one yet.</li>
+  </ul>
+</div></section>
+
+<section id="questions"><div class="wrap">
+  <h2>Questions</h2>
+  <div style="margin-top:1.8rem"><details><summary>What is Outsy?</summary><p>Outsy is a free, self-hosted tool for reaching specific devices and services on networks you run, such as a printer at home or a camera in a workshop. It connects a laptop to a site, or one site to another, and allows only the services you have granted. It is written in Rust and licensed under MIT or Apache-2.0.</p></details><details><summary>Can I connect two sites that both use 192.168.1.0/24?</summary><p>Yes. Outsy gives every shared network its own range of addresses and its own names, so printer.home and printer.workshop can both be 192.168.1.50 on their own networks. Neither site has to renumber, and you can use both at the same time.</p></details><details><summary>How is it different from WireGuard?</summary><p>WireGuard is a fast, small encrypted tunnel, and you manage keys, addresses and firewall rules around it. Outsy adds those parts: named services, per-service access, access that expires, overlapping addresses and an explanation when something fails. WireGuard runs in the kernel and is faster on a local link.</p></details><details><summary>How is it different from Tailscale?</summary><p>Tailscale is a hosted service with apps for every major platform, and it is the easier choice for most teams. Outsy has no hosted part: policy is signed with a key that stays on your own machine, and the servers in the middle cannot grant access. Outsy nodes run on Linux only.</p></details><details><summary>Does temporary access still end if the server is offline?</summary><p>Yes. The end time is inside the signed policy, and every node checks it with a clock that does not move when someone changes the system time. Open connections are cut at the same moment.</p></details><details><summary>Is Outsy post-quantum secure?</summary><p>Key agreement is. Every connection uses X25519MLKEM768, and a peer that offers only classical key agreement is refused. Device certificates and policy signatures still use classical algorithms, ECDSA P-256 and Ed25519. Those protect against impersonation today and cannot be broken later to read recorded traffic.</p></details><details><summary>Does it run on Windows, macOS or phones?</summary><p>Nodes run on Linux, on Intel and ARM machines. The command line that manages the network also builds for Windows, and a Windows machine can run a node inside WSL2. There are no macOS or phone apps.</p></details><details><summary>Has it been audited?</summary><p>No independent security audit has been done. The test suite runs the real programs in isolated networks and covers revocation, expiry, rollback, relay outages and refused connections. Weigh that before you use it for anything critical.</p></details></div>
+</div></section>
+</main>
+<script src="/assets/site.js" defer></script>
+<footer><div class="wrap">
+  <p>Made by <a href="https://niti.life" rel="author">Nitish</a>. Write to <a href="mailto:hello@niti.life">hello@niti.life</a>.</p>
+  <p>Version 0.1.0, free under MIT or Apache-2.0.</p>
+</div></footer>
+</body>
+</html>

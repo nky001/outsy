@@ -1,0 +1,24 @@
+[package]
+name = "outsy-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Narrow privileged helper that applies Outsy host-networking plans on Linux"
+keywords = ["linux", "nftables", "routing", "helper", "outsy"]
+categories = ["command-line-utilities", "os::linux-apis"]
+readme = false
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.191"
+serde_json = "1.0.157"
+ipnet = "2.12.3"
+outsy-platform = { version = "0.1.0", path = "../../crates/platform" }
+outsy-policy = { version = "0.1.0", path = "../../crates/policy" }
+
+[features]
+fault-injection = ["outsy-platform/fault-injection"]

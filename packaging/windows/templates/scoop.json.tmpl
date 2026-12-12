@@ -1,0 +1,17 @@
+{
+    "version": "@VERSION@",
+    "description": "Operator CLI for authorized access between sites you run (node daemon runs in WSL2)",
+    "homepage": "@HOMEPAGE@",
+    "license": "MIT OR Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "@WIN_URL@",
+            "hash": "@WIN_SHA256@"
+        }
+    },
+    "bin": [
+        "outsy.exe",
+        "outsy-wsl.cmd"
+    ],
+    "notes": "Linux node (daemon, helper): run install-wsl.ps1 from the install directory to create the dedicated 'outsy' WSL2 distribution."
+}

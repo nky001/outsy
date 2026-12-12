@@ -1,0 +1,16 @@
+.TH OUTSYD 8 "" "outsy" "System Administration"
+.SH NAME
+outsyd \- Outsy node daemon
+.SH SYNOPSIS
+.B outsyd run
+.br
+.B outsyd check\-config
+.SH DESCRIPTION
+Unprivileged daemon owning peer sessions, policy enforcement, scoped DNS and
+the local CLI socket. Host networking changes go through \fBoutsy\-helper\fR.
+Without a currently valid signed policy it refuses to start (fail closed).
+.SH ENVIRONMENT
+\fBOUTSY_CONFIG\fR, \fBOUTSY_STATE_DIR\fR, \fBOUTSY_RUN_DIR\fR.
+.SH SEE ALSO
+.BR outsy (1),
+.BR outsy\-helper (8)

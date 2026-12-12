@@ -1,0 +1,314 @@
+//! Shared identifiers, the versioned policy document and stable error codes.
+//!
+//! This crate has no platform or crypto dependencies. Everything here is plain
+//! data that gets signed (by `outsy-trust`), evaluated (by `outsy-policy`) and
+//! enforced (by `outsy-net`).
+
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+pub mod error;
+pub use error::{Code, OutsyError};
+
+/// ALPN for the peer data/control session. Versioned; a different data-plane
+/// profile would use a different ALPN rather than silently change this one.
+pub const ALPN_PEER: &[u8] = b"outsy/1";
+/// ALPN for the coordinator (enrollment, policy delivery, candidate exchange).
+pub const ALPN_CONTROL: &[u8] = b"outsy-ctl/1";
+/// ALPN for the relay allocation protocol.
+pub const ALPN_RELAY: &[u8] = b"outsy-relay/1";
+
+/// The only key agreement the strict profile accepts.
+pub const KX_GROUP: &str = "X25519MLKEM768";
+/// Device authentication profile reported next to the key agreement.
+pub const AUTH_PROFILE: &str = "x509-ecdsa-p256 (classical)";
+
+pub const POLICY_VERSION: u32 = 1;
+
+pub type UnixSecs = u64;
+
+/// Where a policy decision applies. Kept as strings in the document so the
+/// signed JSON stays easy to audit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Gateway,
+    Roaming,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Proto {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+impl Proto {
+    pub fn from_ip_proto(p: u8) -> Option<Proto> {
+        match p {
+            6 => Some(Proto::Tcp),
+            17 => Some(Proto::Udp),
+            1 | 58 => Some(Proto::Icmp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "value")]
+pub enum Principal {
+    /// Every node that is a member of this group.
+    Group(String),
+    /// One node, by node id.
+    Node(String),
+    /// Approved LAN sources behind a site gateway. The gateway's own firewall
+    /// classifies the source by interface and configured subnet; the remote
+    /// side trusts that classification only as far as it trusts the gateway.
+    SiteLan(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// `traffic.connect`: open flows to the resource.
+    Connect,
+    /// `discovery.read`: see the service in catalog and DNS.
+    Discover,
+    /// `discovery.publish`: allowed to publish observations for the site.
+    Publish,
+    /// `route.export`: allowed to export prefixes (held by a site gateway).
+    Export,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortRange {
+    pub from: u16,
+    pub to: u16,
+}
+
+impl PortRange {
+    pub fn contains(&self, p: u16) -> bool {
+        self.from <= p && p <= self.to
+    }
+}
+
+/// What a grant applies to. Every field narrows: an omitted field matches all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resource {
+    /// Site id (stable) the resource lives in. Required.
+    pub site: String,
+    /// Export id inside the site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<String>,
+    /// Real (site-local) prefix inside the export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cidr: Option<IpNet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protos: Vec<Proto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortRange>,
+    /// Service id (see `Service`). Used by discovery grants and by
+    /// service-scoped connect grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub id: String,
+    pub effect: Effect,
+    pub principals: Vec<Principal>,
+    pub action: Action,
+    pub resource: Resource,
+    /// Temporary access: every node stops honoring the grant at this time, on
+    /// its own clock, with or without a coordinator. Allow grants only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<UnixSecs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Export {
+    pub id: String,
+    /// Prefix on the site LAN, in site-local addressing.
+    pub cidr: IpNet,
+    /// For IPv4: the unique per-tenant alias block of the same prefix length
+    /// that other nodes use to reach this export. Required for IPv4 exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<Ipv4Net>,
+    /// Gateway interface that faces the export (informational for the
+    /// plan, enforced by the helper's firewall rules).
+    pub interface: String,
+    /// Source-NAT into the LAN. Required when the LAN has no return routes.
+    #[serde(default = "yes")]
+    pub nat: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    /// Stable identifier. Never reused. Survives renames and gateway swaps.
+    pub id: String,
+    /// DNS label used in site-qualified names.
+    pub name: String,
+    /// Static candidate endpoints for the gateway (direct path profile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<Export>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    /// Site id for gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    pub overlay_v4: Ipv4Addr,
+    pub overlay_v6: Ipv6Addr,
+    /// Extra source prefixes the node may present without NAT (routed mode).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_prefixes: Vec<IpNet>,
+}
+
+/// A discovery record the operator configured (or a connector reported and the
+/// admin pinned). Live observations are not part of signed policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub id: String,
+    /// Host label, unique inside a site, *not* across sites.
+    pub name: String,
+    pub site: String,
+    pub export: String,
+    /// Real address on the site LAN.
+    pub addr: IpAddr,
+    pub port: u16,
+    pub proto: Proto,
+    /// DNS-SD type, e.g. `_ipp._tcp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_sd: Option<String>,
+    /// Device identity binding. `None` means the grant is address-scoped and
+    /// the CLI says so explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_identity: Option<String>,
+}
+
+/// A single-use enrollment authority. The invite *secret* is an Ed25519 seed
+/// known only to whoever holds the invite; the policy carries only its public
+/// key. A node's membership is then provable offline by every peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invite {
+    pub id: String,
+    /// Hex Ed25519 public key.
+    pub public_key: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    pub expires_at: UnixSecs,
+    /// Addresses the admin reserved for whichever node redeems the invite.
+    pub overlay_v4: Ipv4Addr,
+    pub overlay_v6: Ipv6Addr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityProfile {
+    /// TLS 1.3, X25519MLKEM768 only, classical device authentication.
+    HybridStrict,
+}
+
+/// The signed policy snapshot. Canonical bytes are whatever was signed: the
+/// envelope carries them verbatim, so there is no re-serialization ambiguity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub version: u32,
+    pub tenant: String,
+    /// Monotonic. Nodes persist the highest accepted value.
+    pub generation: u64,
+    pub issued_at: UnixSecs,
+    pub expires_at: UnixSecs,
+    /// Private delegated DNS suffix, e.g. `outsy.internal`.
+    pub dns_suffix: String,
+    pub overlay_v4: Ipv4Net,
+    pub alias_pool_v4: Ipv4Net,
+    pub overlay_v6: Ipv6Net,
+    pub min_profile: SecurityProfile,
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub invites: Vec<Invite>,
+    #[serde(default)]
+    pub grants: Vec<Grant>,
+    #[serde(default)]
+    pub services: Vec<Service>,
+    /// Alias blocks that were exported once and must not be reassigned.
+    #[serde(default)]
+    pub retired_aliases: Vec<Ipv4Net>,
+    #[serde(default)]
+    pub revoked_nodes: Vec<String>,
+}
+
+impl Policy {
+    pub fn site(&self, id: &str) -> Option<&Site> {
+        self.sites.iter().find(|s| s.id == id)
+    }
+    pub fn site_by_name(&self, name: &str) -> Option<&Site> {
+        self.sites.iter().find(|s| s.name == name)
+    }
+    pub fn node(&self, id: &str) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+    pub fn gateway_of(&self, site_id: &str) -> Option<&Node> {
+        self.nodes
+            .iter()
+            .find(|n| n.role == Role::Gateway && n.site.as_deref() == Some(site_id))
+    }
+}
+
+/// Deterministic lowercase DNS label check shared by names everywhere.
+pub fn valid_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Packet-level 5-tuple summary used for audit and explain output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowKey {
+    pub proto: Proto,
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub sport: u16,
+    pub dport: u16,
+}

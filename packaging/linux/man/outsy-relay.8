@@ -1,0 +1,14 @@
+.TH OUTSY-RELAY 8 "" "outsy" "System Administration"
+.SH NAME
+outsy\-relay \- Outsy relay for sites that cannot connect directly
+.SH SYNOPSIS
+.B outsy\-relay \-\-policy \fIfile\fB \-\-trust \fItrust.json\fB \-\-cert \fIchain.pem\fB \-\-key \fIkey.pem\fR [\fIoptions\fR]
+.SH DESCRIPTION
+Forwards packets between members of one tenant. Traffic is encrypted end to end
+between the nodes, so the relay cannot read or change it. Point \fB\-\-policy\fR at
+the coordinator's \fIcurrent.json\fR, which includes devices enrolled by invite.
+.PP
+Listens on UDP port 7445 and opens one further UDP port per allocation.
+.SH SEE ALSO
+.BR outsy (1),
+.BR outsy\-control (8)

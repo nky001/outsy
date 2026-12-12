@@ -1,0 +1,328 @@
+//! On-disk state: identity, pinned trust, the accepted policy and the
+//! monotonic bookkeeping that defends against rollback and clock abuse.
+//!
+//! Every write is atomic (temp file, fsync, rename, fsync of the directory).
+//! Secrets are created with mode 0600.
+
+use outsy_model::Code;
+use outsy_policy::{wall_secs, Compiled, Reject, MAX_SKEW_SECS};
+use outsy_trust::{SignedPolicy, TrustBundle};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub state: PathBuf,
+    pub run: PathBuf,
+}
+
+impl Paths {
+    /// Defaults follow the FHS; `OUTSY_CONFIG`, `OUTSY_STATE_DIR` and
+    /// `OUTSY_RUN_DIR` override them (used by the lab and by non-root runs).
+    pub fn from_env() -> Self {
+        let g = |k: &str, d: &str| {
+            std::env::var(k)
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(d))
+        };
+        Self {
+            config: g("OUTSY_CONFIG", "/etc/outsy/node.toml"),
+            state: g("OUTSY_STATE_DIR", "/var/lib/outsy"),
+            run: g("OUTSY_RUN_DIR", "/run/outsy"),
+        }
+    }
+    pub fn helper_socket(&self) -> PathBuf {
+        self.run.join("helper.sock")
+    }
+    pub fn ipc_socket(&self) -> PathBuf {
+        self.run.join("outsyd.sock")
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PolicyState {
+    /// Highest generation ever accepted.
+    pub generation: u64,
+    pub tenant: String,
+    pub accepted_wall: u64,
+    /// Highest wall-clock reading ever persisted; a lower reading later means
+    /// the clock moved backwards (or the disk was restored).
+    pub last_wall_seen: u64,
+    /// Set by `outsy state mark-restored` or by checkpoint mismatch.
+    pub needs_fresh: bool,
+}
+
+/// An operator-retained note of the newest generation they know exists. It
+/// lives outside this disk, which is the only way to detect a full rollback.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub tenant: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("io {0}: {1}")]
+    Io(String, String),
+    #[error("{0}")]
+    Reject(#[from] Reject),
+    #[error("not enrolled: {0} is missing")]
+    NotEnrolled(String),
+    #[error("bad data in {0}: {1}")]
+    Bad(String, String),
+}
+
+pub struct Store {
+    pub root: PathBuf,
+    /// Serializes read-modify-write of policy state: a peer pull and an
+    /// operator install can race, and the loser must see the winner's state.
+    gate: std::sync::Mutex<()>,
+}
+
+pub fn write_atomic(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut oo = std::fs::OpenOptions::new();
+    oo.write(true).create(true).truncate(true);
+    // Windows has no mode bits: secrets there rely on the user-profile ACL.
+    #[cfg(unix)]
+    oo.mode(if secret { 0o600 } else { 0o644 });
+    #[cfg(not(unix))]
+    let _ = secret;
+    let mut f = oo.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            gate: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn read(&self, rel: &str) -> Result<String, StateError> {
+        std::fs::read_to_string(self.p(rel)).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StateError::NotEnrolled(rel.into())
+            } else {
+                StateError::Io(rel.into(), e.to_string())
+            }
+        })
+    }
+
+    fn write(&self, rel: &str, data: &[u8], secret: bool) -> Result<(), StateError> {
+        write_atomic(&self.p(rel), data, secret)
+            .map_err(|e| StateError::Io(rel.into(), e.to_string()))
+    }
+
+    pub fn trust(&self) -> Result<TrustBundle, StateError> {
+        serde_json::from_str(&self.read("trust.json")?)
+            .map_err(|e| StateError::Bad("trust.json".into(), e.to_string()))
+    }
+
+    pub fn save_trust(&self, b: &TrustBundle) -> Result<(), StateError> {
+        self.write(
+            "trust.json",
+            serde_json::to_string_pretty(b)
+                .unwrap_or_default()
+                .as_bytes(),
+            false,
+        )
+    }
+
+    pub fn save_identity(
+        &self,
+        key_pem: &str,
+        chain_pem: &str,
+        node_id: &str,
+    ) -> Result<(), StateError> {
+        self.write("identity/key.pem", key_pem.as_bytes(), true)?;
+        self.write("identity/chain.pem", chain_pem.as_bytes(), false)?;
+        self.write("identity/node_id", node_id.as_bytes(), false)
+    }
+
+    pub fn identity(&self) -> Result<(String, String, String), StateError> {
+        Ok((
+            self.read("identity/key.pem")?,
+            self.read("identity/chain.pem")?,
+            self.read("identity/node_id")?.trim().to_string(),
+        ))
+    }
+
+    pub fn node_id(&self) -> Result<String, StateError> {
+        Ok(self.read("identity/node_id")?.trim().to_string())
+    }
+
+    pub fn policy_state(&self) -> PolicyState {
+        self.read("policy/state.json")
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_policy_state(&self, s: &PolicyState) -> Result<(), StateError> {
+        self.write(
+            "policy/state.json",
+            serde_json::to_string_pretty(s)
+                .unwrap_or_default()
+                .as_bytes(),
+            false,
+        )
+    }
+
+    pub fn checkpoint(&self) -> Option<Checkpoint> {
+        self.read("checkpoint.json")
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_checkpoint(&self, c: &Checkpoint) -> Result<(), StateError> {
+        self.write(
+            "checkpoint.json",
+            serde_json::to_string_pretty(c)
+                .unwrap_or_default()
+                .as_bytes(),
+            false,
+        )
+    }
+
+    /// Record a wall-clock reading so a later backward jump is detectable.
+    pub fn touch_clock(&self, now: u64) {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.policy_state();
+        if now > s.last_wall_seen {
+            s.last_wall_seen = now;
+            let _ = self.save_policy_state(&s);
+        }
+    }
+
+    pub fn mark_restored(&self) -> Result<(), StateError> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.policy_state();
+        s.needs_fresh = true;
+        self.save_policy_state(&s)
+    }
+
+    /// Accept a snapshot received from a peer or coordinator. Persists it only
+    /// if it is valid, fresh and not older than anything accepted before.
+    pub fn accept_policy(&self, signed: &SignedPolicy) -> Result<Compiled, StateError> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let bundle = self.trust()?;
+        let st = self.policy_state();
+        let now = wall_secs();
+        self.check_clock(&st, now)?;
+        let c = Compiled::accept(signed, &bundle, Some(st.generation), now)?;
+        let gen = c.policy.generation;
+        // A restored disk must see strictly newer authority before it forwards.
+        if st.needs_fresh && gen <= st.generation && st.generation > 0 {
+            return Err(Reject { code: Code::Stale, reason: "state was restored from backup; waiting for a newer signed policy from the operator".into() }.into());
+        }
+        self.write(
+            "policy/current.json",
+            serde_json::to_string_pretty(signed)
+                .unwrap_or_default()
+                .as_bytes(),
+            false,
+        )?;
+        let new = PolicyState {
+            generation: gen.max(st.generation),
+            tenant: c.policy.tenant.clone(),
+            accepted_wall: now,
+            last_wall_seen: now.max(st.last_wall_seen),
+            needs_fresh: if gen > st.generation {
+                false
+            } else {
+                st.needs_fresh
+            },
+        };
+        self.save_policy_state(&new)?;
+        Ok(c)
+    }
+
+    fn check_clock(&self, st: &PolicyState, now: u64) -> Result<(), Reject> {
+        if st.last_wall_seen > 0 && now + MAX_SKEW_SECS < st.last_wall_seen {
+            return Err(Reject {
+                code: Code::Stale,
+                reason: format!(
+                    "wall clock is {}s behind the last time this node saw; fix the clock (or run `outsy state mark-restored` after restoring a backup)",
+                    st.last_wall_seen - now
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Load the cached policy at startup, applying the restart rules: the
+    /// signature and tenant must verify, the lease must still be valid on the
+    /// wall clock, the clock must not have gone backwards, and neither the
+    /// operator checkpoint nor a restore marker may show the state is stale.
+    pub fn load_policy(&self) -> Result<Compiled, StateError> {
+        let bundle = self.trust()?;
+        let raw = self.read("policy/current.json")?;
+        let signed: SignedPolicy = serde_json::from_str(&raw)
+            .map_err(|e| StateError::Bad("policy/current.json".into(), e.to_string()))?;
+        let st = self.policy_state();
+        let now = wall_secs();
+        self.check_clock(&st, now)?;
+        if st.needs_fresh {
+            return Err(Reject {
+                code: Code::Stale,
+                reason: "state is marked as restored: forwarding stays closed until a newer signed policy arrives".into(),
+            }
+            .into());
+        }
+        if let Some(cp) = self.checkpoint() {
+            if cp.tenant == bundle.tenant && st.generation < cp.generation {
+                return Err(Reject {
+                    code: Code::Stale,
+                    reason: format!(
+                        "local policy generation {} is older than the operator checkpoint {}; this node was likely restored from an old backup",
+                        st.generation, cp.generation
+                    ),
+                }
+                .into());
+            }
+        }
+        // Do not re-apply the "highest generation" rule here: this *is* the
+        // highest generation we have.
+        let c = Compiled::accept(&signed, &bundle, None, now)?;
+        if c.policy.generation < st.generation {
+            return Err(Reject {
+                code: Code::Stale,
+                reason: "cached policy is older than recorded state".into(),
+            }
+            .into());
+        }
+        Ok(c)
+    }
+
+    pub fn load_signed(&self) -> Option<SignedPolicy> {
+        self.read("policy/current.json")
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+}

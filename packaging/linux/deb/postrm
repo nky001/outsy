@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+case "$1" in
+remove)
+    [ -d /run/systemd/system ] && systemctl daemon-reload || true
+    ;;
+purge)
+    rm -f /etc/outsy/helper.env /etc/outsy/helper-options.env
+    rm -rf /var/lib/outsy /var/lib/outsy-helper /var/lib/outsy-control /run/outsy
+    rmdir /etc/outsy 2>/dev/null || true
+    id outsy >/dev/null 2>&1 && { deluser --system outsy >/dev/null 2>&1 || userdel outsy || true; }
+    getent group outsy >/dev/null && { delgroup --system outsy >/dev/null 2>&1 || groupdel outsy || true; }
+    [ -d /run/systemd/system ] && systemctl daemon-reload || true
+    ;;
+esac
+exit 0

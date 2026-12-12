@@ -1,0 +1,44 @@
+[Unit]
+Description=Outsy relay (forwards end-to-end encrypted traffic it cannot read)
+Documentation=man:outsy-relay(8)
+After=network-online.target outsy-control.service
+Wants=network-online.target
+# From `outsy service issue`.
+ConditionPathExists=/etc/outsy/relay/chain.pem
+
+[Service]
+Type=simple
+User=outsy
+Group=outsy
+Environment=OUTSY_RELAY_LISTEN=0.0.0.0:7445
+# current.json is the coordinator's copy of the policy with membership proofs.
+# On a separate relay host, set OUTSY_RELAY_POLICY in relay.env to a file you deliver.
+Environment=OUTSY_RELAY_POLICY=/var/lib/outsy-control/current.json
+EnvironmentFile=-/etc/outsy/relay.env
+ExecStart=/usr/bin/outsy-relay --listen ${OUTSY_RELAY_LISTEN} --policy ${OUTSY_RELAY_POLICY} --trust /etc/outsy/relay/trust.json --cert /etc/outsy/relay/chain.pem --key /etc/outsy/relay/key.pem $OUTSY_RELAY_OPTIONS
+Restart=on-failure
+RestartSec=2
+# One UDP port, one state directory, no privileges.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+[package]
+name = "outsy-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Hybrid post-quantum QUIC datagram transport (X25519MLKEM768) for Outsy"
+keywords = ["quic", "post-quantum", "tls", "vpn", "outsy"]
+categories = ["network-programming", "cryptography"]
+readme = false
+
+[dependencies]
+bytes = "1.12.2"
+quinn = "0.11.12"
+quinn-proto = { version = "0.11.19", default-features = false }
+socket2 = "0.6.5"
+rustls = "0.23.48"
+rustls-pki-types = "1.16.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tracing = "0.1.44"
+outsy-model = { version = "0.1.0", path = "../model" }
+outsy-trust = { version = "0.1.0", path = "../trust" }

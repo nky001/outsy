@@ -1,0 +1,44 @@
+[Unit]
+Description=Outsy coordinator (invites, policy distribution, certificate renewal)
+Documentation=man:outsy-control(8)
+After=network-online.target
+Wants=network-online.target
+# From `outsy network export-control` and `outsy service issue`.
+ConditionPathExists=/var/lib/outsy-control/issuer.json
+ConditionPathExists=/etc/outsy/control/chain.pem
+
+[Service]
+Type=simple
+User=outsy
+Group=outsy
+Environment=OUTSY_CONTROL_LISTEN=0.0.0.0:7444
+EnvironmentFile=-/etc/outsy/control.env
+ExecStart=/usr/bin/outsy-control --listen ${OUTSY_CONTROL_LISTEN} --state /var/lib/outsy-control --cert /etc/outsy/control/chain.pem --key /etc/outsy/control/key.pem
+StateDirectory=outsy-control
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+# One UDP port, one state directory, no privileges.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

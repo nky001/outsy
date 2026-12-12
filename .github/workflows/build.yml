@@ -1,0 +1,81 @@
+# Builds every release file and installs the packages on real distributions.
+name: build
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: packages-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake rpm
+          python3 -m venv ~/tools
+          ~/tools/bin/pip install --quiet cargo-zigbuild==0.24.1 ziglang==0.17.1
+          echo "$HOME/tools/bin" >> "$GITHUB_PATH"
+          rustup toolchain install
+      - name: Build everything
+        run: packaging/release.sh
+      - name: Run it in the container file layout
+        run: sudo BIN=target/x86_64-unknown-linux-gnu/release packaging/container/smoke.sh
+      - name: Install the packages on each distribution
+        run: |
+          check='outsy --version && outsyd --version && outsy-helper --version && outsy-control --version && outsy-relay --version'
+          for image in debian:12 debian:13 ubuntu:22.04; do
+            echo "== $image"
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -ec "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /dist/outsy_*_amd64.deb >/dev/null && $check && apt-get purge -y -qq outsy >/dev/null"
+          done
+          for image in almalinux:8 fedora:latest; do
+            echo "== $image"
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -ec "dnf install -y -q /dist/outsy-*.x86_64.rpm >/dev/null && $check && dnf remove -y -q outsy >/dev/null"
+          done
+          echo "== npm"
+          docker run --rm -v "$PWD/dist:/dist:ro" node:22-slim sh -ec 'cd /tmp && npm init -y >/dev/null && npm install --silent --no-audit --no-fund /dist/outsy-linux-x64-*.tgz $(ls /dist/outsy-[0-9]*.tgz) && npx --no-install outsy --version'
+          echo "== pip"
+          docker run --rm -v "$PWD/dist:/dist:ro" python:3.9-slim sh -ec 'pip install -q --root-user-action=ignore /dist/outsy-*manylinux*x86_64.whl && outsy --version'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+  windows:
+    needs: packages
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Install the wheel and the npm package, then sign a policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist=$(cygpath -m "$PWD/dist")
+          python -m venv venv
+          venv/Scripts/python -m pip install -q "$dist"/outsy-*-win_amd64.whl
+          venv/Scripts/outsy.exe --version
+          mkdir app && cd app
+          npm init -y >/dev/null
+          npm install --silent --no-audit --no-fund "$dist"/outsy-win32-x64-*.tgz "$(ls "$dist"/outsy-[0-9]*.tgz)"
+          export OUTSY_ADMIN_DIR=admin
+          outsy() { npx --no-install outsy "$@"; }
+          outsy network init
+          outsy site create home --endpoint 203.0.113.5:7443
+          outsy site export home --cidr 192.168.1.0/24 --interface eth1
+          outsy service add home printer --addr 192.168.1.50 --port 9100
+          outsy grant add --to group:family --action connect --site home --service printer --for 2h
+          outsy policy diff
+          outsy policy sign --out policy.signed.json
+          test -s policy.signed.json

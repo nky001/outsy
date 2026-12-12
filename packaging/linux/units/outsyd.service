@@ -1,0 +1,37 @@
+[Unit]
+Description=Outsy node daemon
+After=network-online.target outsy-helper.service
+Wants=network-online.target
+Requires=outsy-helper.service
+
+[Service]
+Type=simple
+User=outsy
+Group=outsy
+Environment=OUTSY_CONFIG=/etc/outsy/node.toml OUTSY_STATE_DIR=/var/lib/outsy OUTSY_RUN_DIR=/run/outsy
+ExecStartPre=/usr/bin/outsyd check-config
+ExecStart=/usr/bin/outsyd run
+StateDirectory=outsy
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+# Unprivileged: all host networking goes through the helper socket.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/run/outsy
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+# Metadata for the prebuilt-binary wheels. The wheels are assembled by
+# build_wheel.py (it reads this table), because the payload is the compiled
+# outsy, outsyd and outsy-helper binaries rather than Python code. There is no
+# sdist: nothing here can be built from source with pip.
+
+[project]
+name = "outsy"
+version = "0.1.0"
+description = "Reach one device on another network, not the whole network. Self-hosted, with access that expires by itself"
+requires-python = ">=3.8"
+license = { text = "MIT OR Apache-2.0" }
+keywords = ["vpn", "networking", "post-quantum", "self-hosted", "lan"]
+classifiers = [
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Rust",
+  "Topic :: System :: Networking",
+  "Environment :: Console",
+]
+
+[project.scripts]
+outsy = "outsy:main"
+outsyd = "outsy:main_outsyd"
+outsy-helper = "outsy:main_helper"

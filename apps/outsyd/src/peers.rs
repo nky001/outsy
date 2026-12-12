@@ -1,0 +1,452 @@
+//! Peer sessions: accept, dial, tie-break, lifetime, and the peer control
+//! protocol (policy exchange, reachability probes).
+
+use crate::shared::{PeerConn, Shared};
+use crate::tunnel;
+use outsy_model::*;
+use outsy_transport::{ctl, dial_with, peer_node_id, quinn};
+use outsy_trust::SignedPolicy;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const CLOSE_REVOKED: u32 = 1;
+pub const CLOSE_DUPLICATE: u32 = 2;
+pub const CLOSE_AGED: u32 = 3;
+pub const CLOSE_EXPIRED: u32 = 4;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "req", rename_all = "snake_case")]
+pub enum PeerReq {
+    /// Send me your policy if it is newer than `have`.
+    Policy { have: u64 },
+    /// "I have a newer policy": prompts the receiver to pull.
+    Hint { generation: u64 },
+    /// Bounded reachability probe of a service in the receiver's site.
+    Probe { service: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "resp", rename_all = "snake_case")]
+pub enum PeerResp {
+    Policy { signed: Option<SignedPolicy> },
+    Ack,
+    Probe { ok: bool, detail: String },
+    Err { code: Code, message: String },
+}
+
+/// Admission callback for the TLS layer, bound to the live engine so it sees
+/// every policy update and the lease state.
+pub fn admit(engine: Arc<outsy_net::Engine>) -> outsy_transport::Admit {
+    Arc::new(move |id: &str| {
+        if !engine.live() {
+            return Err("local policy lease expired".into());
+        }
+        if engine.policy().is_member(id) {
+            Ok(())
+        } else {
+            Err("not a member in the current signed policy".into())
+        }
+    })
+}
+
+pub async fn accept_loop(sh: Arc<Shared>) {
+    let ep = sh.endpoint.clone();
+    while let Some(inc) = ep.accept().await {
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            let conn = match inc.await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!("inbound handshake failed: {e}");
+                    return;
+                }
+            };
+            let Some(id) = peer_node_id(&conn) else {
+                conn.close(CLOSE_REVOKED.into(), b"no node identity");
+                return;
+            };
+            run_conn(sh, conn, id, false).await;
+        });
+    }
+}
+
+fn register(sh: &Arc<Shared>, pc: Arc<PeerConn>) -> bool {
+    let mut w = sh.conns.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = w.get(&pc.id) {
+        if old.conn.close_reason().is_none() {
+            let init = |p: &PeerConn| {
+                if p.dialed {
+                    sh.node_id.clone()
+                } else {
+                    p.id.clone()
+                }
+            };
+            let (a, b) = (init(&pc), init(old));
+            // Both ends apply the same rule: the session started by the
+            // smaller node id wins; ties (same initiator) prefer the newer.
+            let keep_new = a <= b;
+            if keep_new {
+                old.conn.close(CLOSE_DUPLICATE.into(), b"duplicate session");
+            } else {
+                pc.conn.close(CLOSE_DUPLICATE.into(), b"duplicate session");
+                return false;
+            }
+        }
+    }
+    w.insert(pc.id.clone(), pc);
+    true
+}
+
+fn unregister(sh: &Arc<Shared>, pc: &Arc<PeerConn>) {
+    let mut w = sh.conns.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = w.get(&pc.id) {
+        if cur.conn.stable_id() == pc.conn.stable_id() {
+            w.remove(&pc.id);
+        }
+    }
+}
+
+pub async fn run_conn(sh: Arc<Shared>, conn: quinn::Connection, id: String, dialed: bool) {
+    if !sh.engine.live() || !sh.policy().is_member(&id) {
+        conn.close(CLOSE_REVOKED.into(), b"not authorized");
+        return;
+    }
+    let pc = Arc::new(PeerConn {
+        id: id.clone(),
+        conn: conn.clone(),
+        dialed,
+        since: Instant::now(),
+        via_relay: sh
+            .cfg
+            .relay
+            .as_ref()
+            .map(|r| r.addr.ip() == conn.remote_address().ip())
+            .unwrap_or(false),
+    });
+    if !register(&sh, pc.clone()) {
+        return;
+    }
+    tracing::info!(peer = %id, dialed, remote = %conn.remote_address(), "session up (X25519MLKEM768)");
+    let Some(tun) = sh.tun.get().cloned() else {
+        conn.close(CLOSE_EXPIRED.into(), b"not ready");
+        unregister(&sh, &pc);
+        return;
+    };
+    let rx = tokio::spawn(tunnel::recv_loop(sh.clone(), tun, id.clone(), conn.clone()));
+    let streams = tokio::spawn(serve_streams(sh.clone(), conn.clone(), id.clone()));
+    // Exchange policy right away (either side may hold the newer one).
+    let pull = tokio::spawn(pull_policy(sh.clone(), conn.clone()));
+    let max_age = Duration::from_secs(sh.cfg.net.max_session_secs.max(30));
+    // Randomized renewal so peers do not re-handshake in lockstep.
+    let jitter = Duration::from_millis(rand_ms(max_age.as_millis() as u64 / 10));
+    tokio::select! {
+        _ = conn.closed() => {}
+        _ = tokio::time::sleep(max_age + jitter) => {
+            conn.close(CLOSE_AGED.into(), b"session renewal");
+        }
+    }
+    rx.abort();
+    streams.abort();
+    pull.abort();
+    unregister(&sh, &pc);
+    sh.engine.forget_peer(&id);
+    tracing::info!(peer = %id, "session closed");
+}
+
+fn rand_ms(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    outsy_trust::random_bytes::<8>()
+        .iter()
+        .fold(0u64, |a, b| (a << 8) | *b as u64)
+        % n
+}
+
+async fn serve_streams(sh: Arc<Shared>, conn: quinn::Connection, peer: String) {
+    while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
+        let sh = sh.clone();
+        let peer = peer.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let req: PeerReq = match ctl::read_msg(&mut rx).await {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let resp = handle_req(&sh, &conn, &peer, req).await;
+            let _ = ctl::write_msg(&mut tx, &resp).await;
+            let _ = tx.finish();
+        });
+    }
+}
+
+async fn handle_req(
+    sh: &Arc<Shared>,
+    conn: &quinn::Connection,
+    peer: &str,
+    req: PeerReq,
+) -> PeerResp {
+    if !sh.engine.live() {
+        return PeerResp::Err {
+            code: Code::PolicyExpired,
+            message: "policy lease expired".into(),
+        };
+    }
+    match req {
+        PeerReq::Policy { have } => {
+            let signed = sh.signed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ours = sh.policy().policy.generation;
+            PeerResp::Policy {
+                signed: if ours > have { signed } else { None },
+            }
+        }
+        PeerReq::Hint { generation } => {
+            if generation > sh.policy().policy.generation {
+                tokio::spawn(pull_policy(sh.clone(), conn.clone()));
+            }
+            PeerResp::Ack
+        }
+        PeerReq::Probe { service } => {
+            let c = sh.policy();
+            let Some(node) = c.nodes.get(peer) else {
+                return PeerResp::Err {
+                    code: Code::AuthFailed,
+                    message: "unknown peer".into(),
+                };
+            };
+            let Some(me) = c.nodes.get(&sh.node_id) else {
+                return PeerResp::Err {
+                    code: Code::NotFound,
+                    message: "this node is not in policy".into(),
+                };
+            };
+            let Some(svc) = c
+                .policy
+                .services
+                .iter()
+                .find(|s| s.id == service && Some(s.site.as_str()) == me.site.as_deref())
+            else {
+                return PeerResp::Err {
+                    code: Code::NotFound,
+                    message: "no such service at this site".into(),
+                };
+            };
+            let who = c.principals_of(node);
+            if !c
+                .decide(&who, Action::Connect, &c.service_target(svc))
+                .allow
+            {
+                return PeerResp::Err {
+                    code: Code::TrafficDenied,
+                    message: "not authorized to probe this service".into(),
+                };
+            }
+            let addr = SocketAddr::new(svc.addr, svc.port);
+            let r =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+                    .await;
+            match r {
+                Ok(Ok(_)) => PeerResp::Probe {
+                    ok: true,
+                    detail: format!("tcp connect to {addr} succeeded"),
+                },
+                Ok(Err(e)) => PeerResp::Probe {
+                    ok: false,
+                    detail: format!("tcp connect to {addr} failed: {e}"),
+                },
+                Err(_) => PeerResp::Probe {
+                    ok: false,
+                    detail: format!("tcp connect to {addr} timed out"),
+                },
+            }
+        }
+    }
+}
+
+pub async fn pull_policy(sh: Arc<Shared>, conn: quinn::Connection) {
+    let have = sh.policy().policy.generation;
+    let r: Result<PeerResp, _> = ctl::call(&conn, &PeerReq::Policy { have }).await;
+    if let Ok(PeerResp::Policy { signed: Some(sp) }) = r {
+        match sh.install_policy(sp) {
+            Ok(g) => {
+                tracing::info!(generation = g, "accepted newer policy from peer");
+                announce(&sh).await;
+            }
+            Err(e) => tracing::warn!("peer policy rejected: {e}"),
+        }
+    }
+}
+
+/// Tell every connected peer that a newer policy is available.
+pub async fn announce(sh: &Arc<Shared>) {
+    let gen = sh.policy().policy.generation;
+    let conns: Vec<Arc<PeerConn>> = sh
+        .conns
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for pc in conns {
+        let c = pc.conn.clone();
+        tokio::spawn(async move {
+            let _: Result<PeerResp, _> = ctl::call(&c, &PeerReq::Hint { generation: gen }).await;
+        });
+    }
+}
+
+pub async fn probe(
+    sh: &Arc<Shared>,
+    gw: &str,
+    service: &str,
+) -> Result<(bool, String), (Code, String)> {
+    let Some(pc) = sh.conn(gw) else {
+        return Err((
+            Code::PathUnavailable,
+            "no session to the site gateway".into(),
+        ));
+    };
+    let r: Result<PeerResp, _> = tokio::time::timeout(
+        Duration::from_secs(5),
+        ctl::call(
+            &pc.conn,
+            &PeerReq::Probe {
+                service: service.into(),
+            },
+        ),
+    )
+    .await
+    .map_err(|_| {
+        (
+            Code::PathUnavailable,
+            "probe timed out waiting for the gateway".to_string(),
+        )
+    })?;
+    match r {
+        Ok(PeerResp::Probe { ok, detail }) => Ok((ok, detail)),
+        Ok(PeerResp::Err { code, message }) => Err((code, message)),
+        Ok(_) => Err((Code::Invalid, "unexpected response".into())),
+        Err(e) => Err((Code::PathUnavailable, e.to_string())),
+    }
+}
+
+// ------------------------------------------------------------------ dialing
+
+/// Peers this node is expected to connect to, with their known addresses.
+pub fn desired(sh: &Shared) -> Vec<(String, Vec<SocketAddr>)> {
+    let c = sh.policy();
+    let mut out: HashMap<String, Vec<SocketAddr>> = HashMap::new();
+    for n in c.nodes.values() {
+        if n.id == sh.node_id {
+            continue;
+        }
+        let mut addrs: Vec<SocketAddr> = vec![];
+        if let Some(s) = n.site.as_ref().and_then(|s| c.policy.site(s)) {
+            addrs.extend(s.endpoints.iter().copied());
+        }
+        for sp in sh.cfg.peers.iter().filter(|p| p.node_id == n.id) {
+            addrs.extend(sp.endpoints.iter().copied());
+        }
+        if !addrs.is_empty() || (sh.cfg.relay.is_some() && n.role == Role::Gateway) {
+            addrs.dedup();
+            out.insert(n.id.clone(), addrs);
+        }
+    }
+    out.into_iter().collect()
+}
+
+type DialState = Arc<Mutex<HashMap<String, (Instant, Duration, bool)>>>;
+
+pub async fn dial_loop(sh: Arc<Shared>) {
+    let state: DialState = Arc::new(Mutex::new(HashMap::new()));
+    loop {
+        tokio::select! {
+            _ = sh.changed.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        if !sh.engine.live() {
+            continue;
+        }
+        for (id, addrs) in desired(&sh) {
+            if sh
+                .conn(&id)
+                .map(|c| c.conn.close_reason().is_none())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                let e = st.entry(id.clone()).or_insert((
+                    Instant::now(),
+                    Duration::from_millis(500),
+                    false,
+                ));
+                if e.2 || Instant::now() < e.0 {
+                    continue;
+                }
+                e.2 = true;
+            }
+            let (sh, state) = (sh.clone(), state.clone());
+            tokio::spawn(async move {
+                let mut ok = false;
+                let force = sh.cfg.relay.as_ref().map(|r| r.force).unwrap_or(false);
+                let mut cands: Vec<SocketAddr> = if force { vec![] } else { addrs };
+                let mut relay_tried = false;
+                let mut i = 0;
+                loop {
+                    if i >= cands.len() {
+                        // Direct candidates exhausted (or forced): ask the relay where the node is.
+                        if relay_tried || sh.cfg.relay.is_none() {
+                            break;
+                        }
+                        relay_tried = true;
+                        match crate::svc::relay_resolve(&sh, &id).await {
+                            Some(ra) => cands.push(ra),
+                            None => break,
+                        }
+                    }
+                    let a = cands[i];
+                    i += 1;
+                    let cfg = sh
+                        .clients
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .peer
+                        .clone();
+                    match tokio::time::timeout(
+                        Duration::from_secs(4),
+                        dial_with(&sh.endpoint, cfg, a, &id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(conn)) => {
+                            ok = true;
+                            {
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(e) = st.get_mut(&id) {
+                                    e.1 = Duration::from_millis(500);
+                                }
+                            }
+                            run_conn(sh.clone(), conn, id.clone(), true).await;
+                            break;
+                        }
+                        Ok(Err(e)) => tracing::debug!(peer = %id, %a, "dial failed: {e}"),
+                        Err(_) => tracing::debug!(peer = %id, %a, "dial timed out"),
+                    }
+                }
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = st.get_mut(&id) {
+                    e.2 = false;
+                    if !ok {
+                        e.1 = (e.1 * 2).min(Duration::from_secs(30));
+                    }
+                    e.0 = Instant::now() + e.1;
+                }
+            });
+        }
+    }
+}

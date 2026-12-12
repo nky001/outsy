@@ -1,0 +1,30 @@
+# A node (gateway or roaming laptop): helper + daemon sharing /run/outsy.
+# Enroll first (outsy identity init / identity install, or `outsy enroll`) so
+# ./node holds identity/, trust.json and policy/.
+name: outsy-node
+services:
+  helper:
+    image: ghcr.io/nky001/outsy-helper:latest
+    restart: unless-stopped
+    network_mode: host            # reconciles routes, nftables and the tunnel of the host
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    volumes:
+      - run:/run/outsy
+      - helper-state:/var/lib/outsy-helper
+  node:
+    image: ghcr.io/nky001/outsy-node:latest
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [helper]
+    user: "65532:65532"
+    cap_drop: [ALL]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - run:/run/outsy
+      - ./node:/var/lib/outsy
+      - ./node.toml:/etc/outsy/node.toml:ro
+volumes:
+  run: {}
+  helper-state: {}

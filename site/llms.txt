@@ -1,0 +1,64 @@
+# Outsy
+
+> Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.
+
+Outsy 0.1.0 is written in Rust by Nitish (https://niti.life, hello@niti.life) and licensed under MIT or Apache-2.0. Nodes run on Linux (x86-64 and ARM64). The management command line also runs on Windows. There is no hosted service and no account.
+
+- [Overview](https://outsy.niti.life/)
+- [Quick start](https://outsy.niti.life/quickstart/)
+
+## Install
+
+- npm: `npx outsy`
+- pip: `pip install outsy`
+- Cargo: `cargo install outsy`
+- Debian, Ubuntu, Fedora and RHEL packages: https://outsy.niti.life/#install
+
+## When something goes wrong
+
+- A contractor’s job is over: Their grant had an end time, so it already stopped working. Nobody had to remember to remove it.
+- A laptop is stolen: Run outsy revoke laptop, sign and publish. Nodes drop it as soon as they get the new policy. A later rollback never lets it back in.
+- Someone writes a dangerous rule: If it breaks a guardrail, Outsy refuses to sign the policy and names the rule at fault.
+- The coordinator goes down: Connected sites keep working until their policy lease ends, 24 hours unless you choose otherwise. After that they stop forwarding rather than guess.
+- The relay is broken into: It only ever held encrypted traffic it has no key for. It cannot read or change what passes through.
+- It just does not connect: Run outsy explain printer.home. It goes through each check in order, stops at the one that failed and tells you what to do.
+
+## Questions
+
+### What is Outsy?
+
+Outsy is a free, self-hosted tool for reaching specific devices and services on networks you run, such as a printer at home or a camera in a workshop. It connects a laptop to a site, or one site to another, and allows only the services you have granted. It is written in Rust and licensed under MIT or Apache-2.0.
+
+### Can I connect two sites that both use 192.168.1.0/24?
+
+Yes. Outsy gives every shared network its own range of addresses and its own names, so printer.home and printer.workshop can both be 192.168.1.50 on their own networks. Neither site has to renumber, and you can use both at the same time.
+
+### How is it different from WireGuard?
+
+WireGuard is a fast, small encrypted tunnel, and you manage keys, addresses and firewall rules around it. Outsy adds those parts: named services, per-service access, access that expires, overlapping addresses and an explanation when something fails. WireGuard runs in the kernel and is faster on a local link.
+
+### How is it different from Tailscale?
+
+Tailscale is a hosted service with apps for every major platform, and it is the easier choice for most teams. Outsy has no hosted part: policy is signed with a key that stays on your own machine, and the servers in the middle cannot grant access. Outsy nodes run on Linux only.
+
+### Does temporary access still end if the server is offline?
+
+Yes. The end time is inside the signed policy, and every node checks it with a clock that does not move when someone changes the system time. Open connections are cut at the same moment.
+
+### Is Outsy post-quantum secure?
+
+Key agreement is. Every connection uses X25519MLKEM768, and a peer that offers only classical key agreement is refused. Device certificates and policy signatures still use classical algorithms, ECDSA P-256 and Ed25519. Those protect against impersonation today and cannot be broken later to read recorded traffic.
+
+### Does it run on Windows, macOS or phones?
+
+Nodes run on Linux, on Intel and ARM machines. The command line that manages the network also builds for Windows, and a Windows machine can run a node inside WSL2. There are no macOS or phone apps.
+
+### Has it been audited?
+
+No independent security audit has been done. The test suite runs the real programs in isolated networks and covers revocation, expiry, rollback, relay outages and refused connections. Weigh that before you use it for anything critical.
+
+## Not a good fit when
+
+- You need macOS or phone apps, or do not want to run a server.
+- You need the highest possible speed on a local link; kernel WireGuard is about twice as fast there.
+- You require an independent security audit; there has not been one.

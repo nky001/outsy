@@ -1,0 +1,42 @@
+[Unit]
+Description=Outsy privileged networking helper
+Documentation=man:outsy(1)
+Before=outsyd.service
+PartOf=outsyd.service
+
+[Service]
+Type=simple
+User=root
+Group=outsy
+ExecStart=/usr/local/bin/outsy-helper serve --socket /run/outsy/helper.sock --journal /var/lib/outsy-helper/journal.json --allow-uid @OUTSY_UID@ --allow-gid @OUTSY_GID@ $OUTSY_HELPER_OPTIONS
+RuntimeDirectory=outsy
+# root:outsy and sticky: the daemon adds its own socket here but cannot replace
+# the helper's.
+RuntimeDirectoryMode=1775
+RuntimeDirectoryPreserve=yes
+StateDirectory=outsy-helper
+StateDirectoryMode=0700
+# Site-specific helper options live in their own file, which no upgrade rewrites:
+#   OUTSY_HELPER_OPTIONS="--allow-prefix 192.168.0.0/16"
+EnvironmentFile=-/etc/outsy/helper-options.env
+Restart=on-failure
+RestartSec=2
+# Narrow privileges: only what route/nft/tun/sysctl changes need.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/proc/sys/net /run/outsy
+
+[Install]
+WantedBy=multi-user.target

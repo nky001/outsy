@@ -1,0 +1,32 @@
+[package]
+name = "outsyd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Unprivileged Outsy node daemon: sessions, enforcement, scoped DNS"
+keywords = ["vpn", "daemon", "quic", "networking", "outsy"]
+categories = ["command-line-utilities", "network-programming"]
+readme = false
+
+[dependencies]
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+outsy-model = { version = "0.1.0", path = "../../crates/model" }
+outsy-trust = { version = "0.1.0", path = "../../crates/trust" }
+outsy-policy = { version = "0.1.0", path = "../../crates/policy" }
+outsy-net = { version = "0.1.0", path = "../../crates/net" }
+outsy-transport = { version = "0.1.0", path = "../../crates/transport" }
+outsy-platform = { version = "0.1.0", path = "../../crates/platform" }
+outsy-node = { version = "0.1.0", path = "../../crates/node" }
+outsy-discovery = { version = "0.1.0", path = "../../crates/discovery" }
+ipnet = "2.12.3"

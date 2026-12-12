@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+case "$1" in
+remove|deconfigure)
+    if [ -d /run/systemd/system ]; then
+        systemctl stop outsyd.service outsy-helper.service outsy-relay.service outsy-control.service 2>/dev/null || true
+        systemctl disable outsyd.service outsy-helper.service outsy-relay.service outsy-control.service 2>/dev/null || true
+    fi
+    # Removes only what the helper journaled as Outsy-owned; foreign routes/tables stay.
+    [ -x /usr/bin/outsy-helper ] && /usr/bin/outsy-helper teardown --journal /var/lib/outsy-helper/journal.json || true
+    ;;
+upgrade)
+    # Keep running on the old binaries; postinst restarts what is active.
+    ;;
+esac
+exit 0

@@ -1,0 +1,28 @@
+.TH OUTSY 1 "" "outsy" "User Commands"
+.SH NAME
+outsy \- operate and inspect an Outsy node
+.SH SYNOPSIS
+.B outsy
+[\fB\-\-json\fR] \fIcommand\fR [\fIargs\fR]
+.SH DESCRIPTION
+Outsy gives authorized, explicitly shared access between sites you operate.
+Offline commands (network, site, service, node, grant, revoke, policy) edit and
+sign policy in \fB\-\-admin\-dir\fR. Runtime commands (status, discover, resolve,
+explain, doctor, peers, counters) talk to the local \fBoutsyd\fR daemon.
+.PP
+Run \fBoutsy help\fR and \fBoutsy help \fIcommand\fR for every option.
+.SH FILES
+.TP
+.I /etc/outsy/node.toml
+Node configuration. Validate with \fBoutsy config check\fR.
+.TP
+.I /var/lib/outsy
+Identity, trust bundle and cached signed policy.
+.SH EXIT STATUS
+0 success; 2 invalid input; 3 not found; 10 access denied; 11 service absent;
+12 policy expired or stale; 13 route problem; 14 path or control plane
+unavailable; 15 endpoint unreachable; 16 DNS mismatch; 17 identity or
+authentication failure; 18 unsupported.
+.SH SEE ALSO
+.BR outsyd (8),
+.BR outsy\-helper (8)

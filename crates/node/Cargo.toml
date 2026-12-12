@@ -1,0 +1,25 @@
+[package]
+name = "outsy-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Node configuration, durable state and local IPC protocol for Outsy"
+keywords = ["config", "state", "ipc", "vpn", "outsy"]
+categories = ["network-programming", "config"]
+readme = false
+
+[dependencies]
+ipnet = "2.12.3"
+libc = "0.2.191"
+outsy-model = { version = "0.1.0", path = "../model" }
+outsy-platform = { version = "0.1.0", path = "../platform" }
+outsy-policy = { version = "0.1.0", path = "../policy" }
+outsy-trust = { version = "0.1.0", path = "../trust" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+toml = "1.2.3"

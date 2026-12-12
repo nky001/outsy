@@ -1,0 +1,8 @@
+/target
+/labs/results/
+*.log
+*.pem
+*.key
+/dist/
+/site/download/
+/site/.vercel/

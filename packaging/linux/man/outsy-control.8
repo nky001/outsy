@@ -1,0 +1,19 @@
+.TH OUTSY-CONTROL 8 "" "outsy" "System Administration"
+.SH NAME
+outsy\-control \- Outsy coordinator
+.SH SYNOPSIS
+.B outsy\-control \-\-state \fIdir\fB \-\-cert \fIchain.pem\fB \-\-key \fIkey.pem\fR [\fB\-\-listen \fIaddr:port\fR]
+.SH DESCRIPTION
+Accepts one\-time invites, hands out the signed policy and renews device
+certificates. It cannot widen what the operator's signed policy allows, and
+nodes keep working without it until their policy lease ends.
+.PP
+\fIdir\fR comes from \fBoutsy network export\-control\fR; the certificate from
+\fBoutsy service issue\fR. Both are re\-read while running. Uses UDP port 7444.
+.SH FILES
+.TP
+.I current.json
+In \fIdir\fR: the policy with membership proofs, for a relay on the same host.
+.SH SEE ALSO
+.BR outsy (1),
+.BR outsy\-relay (8)

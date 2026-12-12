@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+active=
+case "$1" in
+configure)
+    getent group outsy >/dev/null || addgroup --system outsy >/dev/null 2>&1 || groupadd --system outsy
+    id outsy >/dev/null 2>&1 || adduser --system --ingroup outsy --no-create-home --shell /usr/sbin/nologin outsy >/dev/null 2>&1 \
+        || useradd --system --gid outsy --no-create-home --shell /usr/sbin/nologin outsy
+    install -d -m 0750 -o outsy -g outsy /var/lib/outsy
+    install -d -m 0700 /var/lib/outsy-helper
+    # The helper admits the daemon user and operators in group outsy.
+    printf 'OUTSY_HELPER_ALLOW="--allow-uid %s --allow-gid %s"\n' "$(id -u outsy)" "$(getent group outsy | cut -d: -f3)" > /etc/outsy/helper.env
+    chmod 0644 /etc/outsy/helper.env
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        if [ -n "$2" ]; then
+            # Upgrade. The daemon stops with the helper it requires, so note what ran first.
+            for u in outsy-helper outsyd outsy-control outsy-relay; do
+                if systemctl is-active --quiet $u; then active="$active $u"; fi
+            done
+            [ -z "$active" ] || systemctl restart $active || true
+            exit 0
+        fi
+        echo "outsy: enroll this node (see 'outsy identity init'), then: systemctl enable --now outsyd" >&2
+    fi
+    ;;
+esac
+exit 0

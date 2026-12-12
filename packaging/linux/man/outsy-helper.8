@@ -1,0 +1,17 @@
+.TH OUTSY-HELPER 8 "" "outsy" "System Administration"
+.SH NAME
+outsy\-helper \- narrow privileged networking helper for Outsy
+.SH SYNOPSIS
+.B outsy\-helper serve
+[\fB\-\-socket\fR \fIpath\fR] [\fB\-\-journal\fR \fIpath\fR] [\fB\-\-allow\-uid\fR \fIuid\fR] [\fB\-\-allow\-gid\fR \fIgid\fR]
+.br
+.B outsy\-helper teardown
+.br
+.B outsy\-helper status
+.SH DESCRIPTION
+Applies routes, one nftables table (inet outsy), the tunnel interface and
+resolver settings that Outsy owns, and journals them so a crash is recovered.
+\fBteardown\fR removes only what the journal says Outsy owns.
+.SH SEE ALSO
+.BR outsy (1),
+.BR outsyd (8)

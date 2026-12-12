@@ -1,0 +1,127 @@
+//! State shared by every daemon task.
+
+use crate::helperc::HelperClient;
+use outsy_model::Code;
+use outsy_net::Engine;
+use outsy_node::{NodeConfig, Store};
+use outsy_policy::{wall_secs, Compiled, Lease, Reject};
+use outsy_trust::{SignedPolicy, TrustBundle};
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
+
+pub struct PeerConn {
+    pub id: String,
+    pub conn: outsy_transport::quinn::Connection,
+    /// True when this node dialed.
+    pub dialed: bool,
+    pub since: Instant,
+    pub via_relay: bool,
+}
+
+pub struct Shared {
+    pub cfg: NodeConfig,
+    pub store: Store,
+    pub node_id: String,
+    pub bundle: TrustBundle,
+    pub engine: Arc<Engine>,
+    pub conns: RwLock<HashMap<String, Arc<PeerConn>>>,
+    pub endpoint: outsy_transport::quinn::Endpoint,
+    pub tun: OnceLock<Arc<AsyncFd<OwnedFd>>>,
+    pub helper: HelperClient,
+    pub signed: Mutex<Option<SignedPolicy>>,
+    /// Wakes the dial loop and the plan applier when policy changes.
+    pub changed: Notify,
+    pub state_note: Mutex<String>,
+    pub conflicts: Mutex<Vec<String>>,
+    pub applied_generation: AtomicU64,
+    pub closed_by_expiry: AtomicBool,
+    pub uid: u32,
+    /// Client configs built from the current device certificate.
+    pub clients: RwLock<crate::identity::Clients>,
+    /// Port of this node's relay allocation (0 = none).
+    pub relay_port: std::sync::atomic::AtomicU16,
+    pub control_state: Mutex<String>,
+    pub ipc_gid: Option<u32>,
+}
+
+impl Shared {
+    pub fn note(&self, s: impl Into<String>) {
+        *self.state_note.lock().unwrap_or_else(|e| e.into_inner()) = s.into();
+    }
+
+    pub fn current_note(&self) -> String {
+        self.state_note
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn policy(&self) -> Arc<Compiled> {
+        self.engine.policy()
+    }
+
+    pub fn conn(&self, id: &str) -> Option<Arc<PeerConn>> {
+        self.conns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Install a new snapshot: verify, persist, switch the engine over, drop
+    /// sessions of nodes that lost membership and queue a host reconcile.
+    pub fn install_policy(self: &Arc<Self>, signed: SignedPolicy) -> Result<u64, Reject> {
+        let before = self.engine.policy();
+        let c = self.store.accept_policy(&signed).map_err(|e| match e {
+            outsy_node::state::StateError::Reject(r) => r,
+            other => Reject {
+                code: Code::Invalid,
+                reason: other.to_string(),
+            },
+        })?;
+        let gen = c.policy.generation;
+        let lease = Lease::new(c.policy.expires_at, wall_secs());
+        let c = Arc::new(c);
+        self.engine.set_policy(c.clone(), lease);
+        *self.signed.lock().unwrap_or_else(|e| e.into_inner()) = Some(signed);
+        self.closed_by_expiry.store(false, Ordering::Relaxed);
+
+        // Authority shrank? Then no older plan may ever be restored by a rollback.
+        let shrank = before.nodes.keys().any(|k| !c.nodes.contains_key(k))
+            || before
+                .policy
+                .grants
+                .iter()
+                .any(|g| !c.policy.grants.contains(g))
+            || before
+                .policy
+                .services
+                .iter()
+                .any(|s| !c.policy.services.contains(s));
+        if shrank {
+            let _ = self.helper.floor(gen);
+        }
+        // Revocation takes effect on live sessions immediately.
+        let conns: Vec<Arc<PeerConn>> = self
+            .conns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for pc in conns {
+            if !c.is_member(&pc.id) {
+                tracing::warn!(peer = %pc.id, "peer no longer in policy: closing session");
+                pc.conn.close(1u32.into(), b"revoked");
+            }
+        }
+        self.note("ok");
+        self.changed.notify_waiters();
+        Ok(gen)
+    }
+}

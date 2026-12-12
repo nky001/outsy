@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: @WINGET_ID@
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: outsy.exe
+    PortableCommandAlias: outsy
+Installers:
+  - Architecture: x64
+    InstallerUrl: @WIN_URL@
+    InstallerSha256: @WIN_SHA256@
+ManifestType: installer
+ManifestVersion: 1.6.0

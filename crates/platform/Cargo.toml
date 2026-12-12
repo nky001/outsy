@@ -1,0 +1,26 @@
+[package]
+name = "outsy-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Typed host-networking plan and idempotent Linux applier (routes, nftables, TUN) for Outsy"
+keywords = ["linux", "nftables", "tun", "routing", "outsy"]
+categories = ["network-programming", "os::linux-apis"]
+readme = false
+
+[dependencies]
+ipnet = "2.12.3"
+libc = "0.2.191"
+outsy-model = { version = "0.1.0", path = "../model" }
+outsy-policy = { version = "0.1.0", path = "../policy" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+[features]
+# Lab-only: lets tests inject a failure after a named apply step.
+fault-injection = []

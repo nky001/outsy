@@ -1,0 +1,10 @@
+# Outsy node configuration. Validate with: outsy config check --file /etc/outsy/node.toml
+name = "CHANGE-ME"
+# "gateway" exports a LAN; "roaming" only consumes.
+role = "roaming"
+
+[net]
+# Gateways only:
+# listen = "0.0.0.0:7443"
+# lan_interface = "eth1"
+dns_listen = "127.0.0.1:5354"

@@ -1,0 +1,11 @@
+$ErrorActionPreference = 'Stop'
+$toolsDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+$packageArgs = @{
+  packageName    = 'outsy'
+  unzipLocation  = $toolsDir
+  url64bit       = '@WIN_URL@'
+  checksum64     = '@WIN_SHA256@'
+  checksumType64 = 'sha256'
+}
+Install-ChocolateyZipPackage @packageArgs
+Write-Host "Linux node: run $toolsDir\install-wsl.ps1 to create the dedicated 'outsy' WSL2 distribution."

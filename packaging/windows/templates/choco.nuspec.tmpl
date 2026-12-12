@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>outsy</id>
+    <version>@VERSION@</version>
+    <title>Outsy</title>
+    <authors>@PUBLISHER@</authors>
+    <projectUrl>@HOMEPAGE@</projectUrl>
+    <license type="expression">MIT OR Apache-2.0</license>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <tags>networking self-hosted wireguard-alternative</tags>
+    <summary>Operator CLI for authorized access between sites you run</summary>
+    <description>Offline policy and enrollment tooling for Outsy. The node daemon and helper use Linux networking and run in a dedicated WSL2 distribution created by install-wsl.ps1.</description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

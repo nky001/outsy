@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Outsy quick start: share one device from your network</title>
+<meta name="description" content="Set up Outsy in eight steps: describe a network, sign the rules, start the coordinator and connect a laptop to one device at another site.">
+<link rel="canonical" href="https://outsy.niti.life/quickstart/">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+<meta name="author" content="Nitish">
+<link rel="author" href="https://niti.life">
+<meta name="theme-color" content="#dfe5ec" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1b2638" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Outsy">
+<meta property="og:title" content="Outsy quick start: share one device from your network">
+<meta property="og:description" content="Set up Outsy in eight steps: describe a network, sign the rules, start the coordinator and connect a laptop to one device at another site.">
+<meta property="og:url" content="https://outsy.niti.life/quickstart/">
+<meta property="og:image" content="https://outsy.niti.life/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Two doors with the same number plate, 192.168.1.50. One of them is open.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Outsy in plain text">
+<link rel="preload" href="/assets/fonts/barlow-semi-condensed-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/barlow-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/site.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"HowTo","name":"Outsy quick start: share one device from your network","description":"Set up Outsy in eight steps: describe a network, sign the rules, start the coordinator and connect a laptop to one device at another site.","step":[{"@type":"HowToStep","position":1,"name":"Describe your network","text":"On your own computer, not on a server. This creates the keys that everything else trusts, so keep the outsy-admin folder private and backed up."},{"@type":"HowToStep","position":2,"name":"Invite your devices","text":"One invite for the machine at the site, called the gateway, and one for each laptop. Each invite works once."},{"@type":"HowToStep","position":3,"name":"Prepare the server","text":"A small Linux server that both sides can reach. Create its files on your computer."},{"@type":"HowToStep","position":4,"name":"Start the server","text":"Install the Debian or Fedora package there, then copy control-state to /var/lib/outsy-control and the other two folders into /etc/outsy. Open UDP ports 7444 and 7445, plus the ports the relay gives out."},{"@type":"HowToStep","position":5,"name":"Publish the rules","text":"Back on your computer."},{"@type":"HowToStep","position":6,"name":"Join each device","text":"Install the same package, then use the invite. Copy outsy-admin/trust.json along with it, and send the fingerprint some other way, such as a phone call."},{"@type":"HowToStep","position":7,"name":"Tell the node where the server is","text":"Edit /etc/outsy/node.toml. A gateway uses role = \"gateway\" and also sets listen and lan_interface under [net]."},{"@type":"HowToStep","position":8,"name":"Connect","text":"outsy doctor checks the installation, and outsy explain shows why a service does or does not work."}]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Outsy","item":"https://outsy.niti.life/"},{"@type":"ListItem","position":2,"name":"Quick start","item":"https://outsy.niti.life/quickstart/"}]}]}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap top">
+  <a class="brand" href="/"><img src="/assets/icon.svg" alt="" width="34" height="34">Outsy</a>
+  <a href="/#how">How it works</a>
+  <a href="/quickstart/">Quick start</a>
+  <a href="/#install">Install</a>
+  <a href="/#questions">Questions</a>
+</header>
+<main id="main" class="wrap doc">
+<h1>Share one device from your network</h1>
+<p class="lead">By the end, a laptop anywhere can reach one printer at home and nothing else there. You need three Linux machines: one at home, one laptop and a small server both can reach. Replace the example addresses with your own.</p>
+<p>Prefer to be asked questions? Run <code>outsy</code> with nothing after it for the guided setup.</p>
+<h2>1. Describe your network</h2><p>On your own computer, not on a server. This creates the keys that everything else trusts, so keep the <code>outsy-admin</code> folder private and backed up.</p><pre class="term" tabindex="0"><code>outsy network init
+outsy site create home --endpoint 203.0.113.5:7443
+outsy site export home --cidr 192.168.1.0/24 --interface eth1
+outsy service add home printer --addr 192.168.1.50 --port 9100
+outsy grant add --to group:family --action connect --site home --service printer</code></pre><h2>2. Invite your devices</h2><p>One invite for the machine at the site, called the gateway, and one for each laptop. Each invite works once.</p><pre class="term" tabindex="0"><code>outsy invite create --name gw-home --role gateway --site home --out gw-home.invite
+outsy invite create --name laptop --group family --out laptop.invite
+outsy policy diff
+outsy policy sign --out policy.signed.json
+outsy network fingerprint</code></pre><h2>3. Prepare the server</h2><p>A small Linux server that both sides can reach. Create its files on your computer.</p><pre class="term" tabindex="0"><code>outsy network export-control --out control-state
+outsy service issue --name control.outsy.internal --out control
+outsy service issue --name relay.outsy.internal --out relay</code></pre><h2>4. Start the server</h2><p>Install the <a href="/#install">Debian or Fedora package</a> there, then copy <code>control-state</code> to <code>/var/lib/outsy-control</code> and the other two folders into <code>/etc/outsy</code>. Open UDP ports 7444 and 7445, plus the ports the relay gives out.</p><pre class="term" tabindex="0"><code>sudo chown -R outsy: /var/lib/outsy-control /etc/outsy/control /etc/outsy/relay
+sudo systemctl enable --now outsy-control outsy-relay</code></pre><h2>5. Publish the rules</h2><p>Back on your computer.</p><pre class="term" tabindex="0"><code>outsy policy publish policy.signed.json --control 198.51.100.7:7444</code></pre><h2>6. Join each device</h2><p>Install the same package, then use the invite. Copy <code>outsy-admin/trust.json</code> along with it, and send the fingerprint some other way, such as a phone call.</p><pre class="term" tabindex="0"><code>sudo -u outsy outsy enroll --invite-stdin --control 198.51.100.7:7444 \
+  --bundle trust.json --fingerprint FINGERPRINT &lt; laptop.invite</code></pre><h2>7. Tell the node where the server is</h2><p>Edit <code>/etc/outsy/node.toml</code>. A gateway uses <code>role = "gateway"</code> and also sets <code>listen</code> and <code>lan_interface</code> under <code>[net]</code>.</p><pre class="term" tabindex="0"><code>name = &quot;laptop&quot;
+role = &quot;roaming&quot;
+
+[control]
+addr = &quot;198.51.100.7:7444&quot;
+
+[relay]
+addr = &quot;198.51.100.7:7445&quot;
+</code></pre><h2>8. Connect</h2><p><code>outsy doctor</code> checks the installation, and <code>outsy explain</code> shows why a service does or does not work.</p><pre class="term" tabindex="0"><code>sudo systemctl enable --now outsyd
+outsy status
+outsy explain printer.home --probe</code></pre>
+<h2>After that</h2>
+<p>Policies last 24 hours unless you pass <code>--lease</code> when signing. Sign and publish again before the lease ends, or nodes stop forwarding. Device certificates renew themselves.</p>
+</main>
+<footer><div class="wrap">
+  <p>Made by <a href="https://niti.life" rel="author">Nitish</a>. Write to <a href="mailto:hello@niti.life">hello@niti.life</a>.</p>
+  <p>Version 0.1.0, free under MIT or Apache-2.0.</p>
+</div></footer>
+</body>
+</html>

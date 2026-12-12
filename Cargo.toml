@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+authors = ["Nitish <hello@niti.life>"]
+homepage = "https://outsy.niti.life"
+repository = "https://github.com/nky001/outsy"
+
+# Release profile.
+# - strip: shipped binaries carry no symbols; profiling uses `bench-profile`.
+# - lto thin + 1 codegen unit: smaller, faster, still reasonable build time.
+# - panic = "unwind" (deliberate): tokio isolates a panicking task, so one bad
+#   peer packet cannot take the daemon down, and the helper's Drop/recovery
+#   paths still run. The hot paths do not unwrap on untrusted input.
+[profile.release]
+debug = 0
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.bench-profile]
+inherits = "release"
+debug = 2
+strip = "none"
+codegen-units = 4
