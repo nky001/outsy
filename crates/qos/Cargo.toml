@@ -1,0 +1,15 @@
+[package]
+name = "outsy-qos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Latency-first packet scheduler: traffic classes, deadlines, coalescing and CoDel"
+keywords = ["qos", "scheduler", "latency", "codel", "outsy"]
+categories = ["network-programming", "algorithms"]
+readme = false
+
+[dependencies]

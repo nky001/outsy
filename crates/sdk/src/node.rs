@@ -1,0 +1,150 @@
+use crate::session::{Authorizer, Session};
+use outsy_model::ALPN_APP;
+use outsy_qos::Budget;
+use outsy_transport::quinn;
+use outsy_transport::{Admit, Identity, TransportError, Tuning};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Transport(#[from] TransportError),
+    #[error("could not connect: {0}")]
+    Connect(String),
+    #[error("the peer is not the node that was asked for")]
+    WrongPeer,
+}
+
+/// Everything a node needs to take part: who it is, who it trusts, who may
+/// connect, and what each peer may open.
+pub struct Config {
+    pub identity: Identity,
+    /// The tenant root certificate, DER.
+    pub root_der: Vec<u8>,
+    /// Whether a peer may connect at all, checked in the handshake.
+    pub admit: Admit,
+    /// What a connected peer may open. There is no default: an embedded node
+    /// must say what it offers.
+    pub authorizer: Arc<dyn Authorizer>,
+    pub tuning: Tuning,
+    /// Cap on the Interactive class, so input traffic cannot starve the rest
+    /// whatever a client does. `None` removes the cap.
+    pub interactive_budget: Option<Budget>,
+}
+
+impl Config {
+    pub fn new(
+        identity: Identity,
+        root_der: Vec<u8>,
+        admit: Admit,
+        authorizer: Arc<dyn Authorizer>,
+    ) -> Self {
+        Self {
+            identity,
+            root_der,
+            admit,
+            authorizer,
+            tuning: Tuning::low_latency(),
+            interactive_budget: Some(Budget {
+                bytes_per_sec: 256 << 10,
+                burst: 32 << 10,
+            }),
+        }
+    }
+}
+
+/// An endpoint that can open sessions to peers and accept sessions from them.
+/// Strict hybrid key agreement (X25519MLKEM768) and certificate checks are the
+/// same as for the tunnel; there is no weaker mode.
+pub struct Node {
+    ep: quinn::Endpoint,
+    client: quinn::ClientConfig,
+    cfg: Arc<Config>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<Session>>,
+}
+
+impl Node {
+    pub fn bind(addr: SocketAddr, cfg: Config) -> Result<Node, Error> {
+        let tls = outsy_transport::tls_pair_for(
+            &[ALPN_APP],
+            ALPN_APP,
+            &cfg.root_der,
+            &cfg.identity,
+            cfg.admit.clone(),
+            &cfg.tuning,
+            None,
+        )?;
+        let ep = outsy_transport::endpoint(addr, Some(tls.server), Some(tls.client.clone()))?;
+        let cfg = Arc::new(cfg);
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(accept_loop(ep.clone(), cfg.clone(), tx));
+        Ok(Node {
+            ep,
+            client: tls.client,
+            cfg,
+            incoming: tokio::sync::Mutex::new(rx),
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        Ok(self.ep.local_addr().map_err(TransportError::Io)?)
+    }
+
+    /// Connect to `peer`, which must prove that node id under the tenant root.
+    pub async fn connect(&self, addr: SocketAddr, peer: &str) -> Result<Session, Error> {
+        let conn = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            outsy_transport::dial_with(&self.ep, self.client.clone(), addr, peer),
+        )
+        .await
+        .map_err(|_| Error::Connect("timed out".into()))??;
+        if outsy_transport::peer_node_id(&conn).as_deref() != Some(peer) {
+            conn.close(1u32.into(), b"wrong peer");
+            return Err(Error::WrongPeer);
+        }
+        Ok(start(&self.cfg, conn, peer.to_owned()))
+    }
+
+    /// The next peer that connected and passed the handshake. `None` after
+    /// [`Node::close`].
+    pub async fn accept(&self) -> Option<Session> {
+        self.incoming.lock().await.recv().await
+    }
+
+    pub fn close(&self) {
+        self.ep.close(0u32.into(), b"closed");
+    }
+}
+
+fn start(cfg: &Config, conn: quinn::Connection, peer: String) -> Session {
+    Session::start(
+        conn,
+        peer,
+        cfg.tuning.datagram_send_buffer,
+        cfg.interactive_budget,
+        cfg.authorizer.clone(),
+    )
+}
+
+async fn accept_loop(ep: quinn::Endpoint, cfg: Arc<Config>, tx: mpsc::Sender<Session>) {
+    while let Some(inc) = ep.accept().await {
+        let (cfg, tx) = (cfg.clone(), tx.clone());
+        // One slow handshake must not hold up the others.
+        tokio::spawn(async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async { inc.await }).await
+            else {
+                return;
+            };
+            let Some(peer) = outsy_transport::peer_node_id(&conn) else {
+                conn.close(1u32.into(), b"no identity");
+                return;
+            };
+            let _ = tx.send(start(&cfg, conn, peer)).await;
+        });
+    }
+}

@@ -13,6 +13,7 @@
 pub mod cc;
 pub mod ctl;
 pub mod kx;
+pub mod lowlat;
 mod verify;
 
 use outsy_model::{ALPN_CONTROL, ALPN_PEER, ALPN_RELAY};
@@ -77,6 +78,24 @@ pub struct Tuning {
     pub mtu_discovery: bool,
     /// Use quinn's experimental BBR instead of the tunnel controller.
     pub bbr: bool,
+    /// Hold the network queue to a few milliseconds (see `lowlat`), at the cost
+    /// of tolerating less queueing than the tunnel controller does.
+    pub low_latency_cc: bool,
+    /// Bidirectional streams the peer may have open at once.
+    pub max_bidi_streams: u32,
+}
+
+impl Tuning {
+    /// For application sessions where waiting time matters more than burst
+    /// absorption: a send buffer of tens of kilobytes, not a megabyte.
+    pub fn low_latency() -> Self {
+        Self {
+            datagram_send_buffer: 64 << 10,
+            max_bidi_streams: 256,
+            low_latency_cc: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Tuning {
@@ -91,6 +110,8 @@ impl Default for Tuning {
             min_mtu: 1200,
             mtu_discovery: true,
             bbr: false,
+            low_latency_cc: false,
+            max_bidi_streams: 64,
         }
     }
 }
@@ -140,12 +161,14 @@ fn transport_config(t: &Tuning) -> Arc<quinn::TransportConfig> {
     }
     if t.bbr {
         tc.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    } else if t.low_latency_cc {
+        tc.congestion_controller_factory(Arc::new(lowlat::LowLatencyConfig));
     } else {
         tc.congestion_controller_factory(Arc::new(cc::TunnelConfig));
     }
     // Only datagrams and our own control streams; no unidirectional streams.
     tc.max_concurrent_uni_streams(0u8.into());
-    tc.max_concurrent_bidi_streams(64u8.into());
+    tc.max_concurrent_bidi_streams(t.max_bidi_streams.into());
     Arc::new(tc)
 }
 
@@ -154,6 +177,29 @@ fn transport_config(t: &Tuning) -> Arc<quinn::TransportConfig> {
 /// `roots_der` is the tenant root CA. `admit` decides, from the node id in the
 /// presented certificate, whether this peer may connect right now.
 pub fn tls_pair(
+    roots_der: &[u8],
+    id: &Identity,
+    admit: Admit,
+    tuning: &Tuning,
+    prov: Option<Arc<rustls::crypto::CryptoProvider>>,
+) -> Result<TlsPair, TransportError> {
+    tls_pair_for(
+        &[ALPN_PEER, ALPN_CONTROL, ALPN_RELAY],
+        ALPN_PEER,
+        roots_der,
+        id,
+        admit,
+        tuning,
+        prov,
+    )
+}
+
+/// Like `tls_pair`, for a protocol of its own: the server offers exactly
+/// `server_alpns` and the client asks for `client_alpn`. Everything else
+/// (strict key agreement, chain checks, admission, no 0-RTT) is identical.
+pub fn tls_pair_for(
+    server_alpns: &[&[u8]],
+    client_alpn: &[u8],
     roots_der: &[u8],
     id: &Identity,
     admit: Admit,
@@ -176,11 +222,7 @@ pub fn tls_pair(
         .with_client_cert_verifier(cv)
         .with_single_cert(id.chain.clone(), key.clone_key())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    sc.alpn_protocols = vec![
-        ALPN_PEER.to_vec(),
-        ALPN_CONTROL.to_vec(),
-        ALPN_RELAY.to_vec(),
-    ];
+    sc.alpn_protocols = server_alpns.iter().map(|a| a.to_vec()).collect();
     sc.max_early_data_size = 0;
     sc.send_tls13_tickets = 0;
     sc.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -193,7 +235,7 @@ pub fn tls_pair(
         .with_custom_certificate_verifier(sv)
         .with_client_auth_cert(id.chain.clone(), key)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    cc.alpn_protocols = vec![ALPN_PEER.to_vec()];
+    cc.alpn_protocols = vec![client_alpn.to_vec()];
     cc.enable_early_data = false;
     cc.resumption = rustls::client::Resumption::disabled();
 

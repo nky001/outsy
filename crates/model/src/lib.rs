@@ -18,6 +18,10 @@ pub const ALPN_PEER: &[u8] = b"outsy/1";
 pub const ALPN_CONTROL: &[u8] = b"outsy-ctl/1";
 /// ALPN for the relay allocation protocol.
 pub const ALPN_RELAY: &[u8] = b"outsy-relay/1";
+/// ALPN for application sessions made with the SDK. Kept apart from
+/// `ALPN_PEER` so an SDK endpoint and a tunnel daemon refuse each other at the
+/// handshake instead of misreading each other's frames.
+pub const ALPN_APP: &[u8] = b"outsy-app/1";
 
 /// The only key agreement the strict profile accepts.
 pub const KX_GROUP: &str = "X25519MLKEM768";

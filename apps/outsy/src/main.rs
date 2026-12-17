@@ -5,6 +5,7 @@ mod admin;
 mod client;
 mod connectors;
 mod remote;
+mod scaffold;
 mod ui;
 
 use admin::Admin;
@@ -90,6 +91,9 @@ enum Cmd {
     /// Guided setup wizard (also what plain `outsy` does in a terminal).
     #[command(alias = "setup")]
     Init,
+    /// Start an application that embeds Outsy (no tunnel, no privileges).
+    #[command(subcommand)]
+    Sdk(SdkCmd),
     /// Live dashboard: peers, paths, key agreement, policy lease, drops.
     Ui,
     /// Show the daemon's state: policy, sessions, key agreement, host networking.
@@ -139,6 +143,12 @@ enum Cmd {
     /// Backup/restore safety.
     #[command(subcommand)]
     State(StateCmd),
+}
+
+#[derive(Subcommand)]
+enum SdkCmd {
+    /// Create a ready-to-run project that connects two embedded nodes.
+    New { dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -765,6 +775,12 @@ fn main() {
             let _ = std::fs::remove_file(paths.state.join("identity/pending.key.pem"));
             println!("enrolled as {cid} in tenant {}", b.tenant);
         }
+        Cmd::Sdk(SdkCmd::New { dir }) => match scaffold::create(&dir) {
+            Ok(m) => {
+                println!("{m}");
+            }
+            Err(e) => fail(Code::Invalid, &e),
+        },
         Cmd::Init => ui::run_wizard(&a, &paths),
         Cmd::Ui => ui::run_dashboard(&paths, json),
         Cmd::Status { watch: true } => ui::run_dashboard(&paths, json),

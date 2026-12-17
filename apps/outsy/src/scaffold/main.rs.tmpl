@@ -1,0 +1,70 @@
+//! A complete Outsy SDK program that runs on one machine: two nodes, a
+//! tenant they both trust, a datagram flow and a stream. Read it top to
+//! bottom, then replace the pieces marked CHANGE ME.
+
+use outsy_sdk::{Config, FlowSpec, Node};
+use outsy_transport::{Admit, Identity};
+use outsy_trust::{DeviceKey, TenantSecrets};
+use std::sync::Arc;
+use std::time::Duration;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// A device identity under the tenant's root. In a real deployment `outsy`
+/// issues these and the program loads them from disk (CHANGE ME).
+fn device(issuer: &outsy_trust::IssuerCredential) -> Result<(String, Identity)> {
+    let key = DeviceKey::generate()?;
+    let cert = issuer.sign_csr(&key.csr_pem()?, 30)?;
+    let chain = format!("{cert}{}", issuer.cert_pem);
+    Ok((key.node_id(), Identity::from_pem(&chain, &key.to_pem())?))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let tenant = TenantSecrets::generate()?;
+    let issuer = tenant.issue_issuer(30)?;
+    let root = tenant.bundle().root_der()?;
+    let admit: Admit = Arc::new(|_| Ok(()));
+
+    // The side that offers a service decides who may use it. This one offers
+    // "hello" and "chat" to everyone it has admitted (CHANGE ME: use
+    // `outsy_sdk::PolicyAuthorizer` to enforce the signed policy instead).
+    let (server_id, server_identity) = device(&issuer)?;
+    let server_cfg = Config::new(
+        server_identity,
+        root.clone(),
+        admit.clone(),
+        Arc::new(|_peer: &str, service: &str| matches!(service, "hello" | "chat")),
+    );
+    let server = Node::bind("127.0.0.1:0".parse()?, server_cfg)?;
+    let addr = server.local_addr()?;
+
+    let (_, client_identity) = device(&issuer)?;
+    let client_cfg = Config::new(client_identity, root, admit, Arc::new(|_: &str, _: &str| false));
+    let client = Node::bind("127.0.0.1:0".parse()?, client_cfg)?;
+
+    let (session, served) = tokio::join!(client.connect(addr, &server_id), server.accept());
+    let (session, served) = (session?, served.ok_or("server stopped")?);
+    println!("connected to {} with X25519MLKEM768", session.peer());
+
+    // A flow for the newest pointer position: older positions are replaced,
+    // never queued behind it.
+    let pointer = session
+        .open_flow(FlowSpec::interactive("hello").latest_only())
+        .await?;
+    for i in 0..5u8 {
+        pointer.send(&[i])?;
+    }
+    let first = tokio::time::timeout(Duration::from_secs(2), served.recv()).await?;
+    println!("server received {:?}", first.map(|d| d.payload));
+
+    // A service the server did not offer is refused before any data moves.
+    match session.open_flow(FlowSpec::bulk("secrets")).await {
+        Err(e) => println!("refused as expected: {e}"),
+        Ok(_) => return Err("the server should have refused".into()),
+    }
+
+    println!("round trip {:?}", session.metrics().rtt);
+    session.close();
+    Ok(())
+}
