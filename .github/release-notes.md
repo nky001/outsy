@@ -1,4 +1,16 @@
-The first release of Outsy: reach one device on another network, not the whole network.
+Outsy can now be built into your own applications, with a transport for real-time use: remote screens, calls and control.
+
+**New crates**
+
+| Crate | What it does |
+| --- | --- |
+| `outsy-sdk` | Authorized streams and low-latency datagram flows without the system tunnel, file and clipboard transfer, a TCP fallback for networks that block UDP, automatic reconnect |
+| `outsy-media` | Audio and video, keyboard, mouse and gamepad input that survives loss, screen tiles, a guard for clicks on content that changed, one screen to many viewers |
+| `outsy-qos` | Scheduling by class with deadlines and queue control |
+
+`outsy sdk new <name>` writes a starter project.
+
+These APIs are new and may change. They have been tested on simulated links, not yet on real wide-area networks, and `outsy-media` carries encoded frames: it has no video codec of its own.
 
 **Install the command line** with `npx outsy`, `pip install outsy` or `cargo install outsy`, or download a package below.
 

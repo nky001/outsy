@@ -42,6 +42,7 @@
 use outsy_transport::quinn;
 
 pub mod files;
+mod link;
 mod metrics;
 mod node;
 mod policy;
@@ -49,6 +50,7 @@ mod session;
 pub mod tcp;
 pub mod wire;
 
+pub use link::Link;
 pub use metrics::PathMetrics;
 pub use node::{Config, Error, Node, Path};
 pub use outsy_qos::{Budget, Class, ClassStats};

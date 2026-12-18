@@ -8,14 +8,16 @@
 //!
 //! The absolute pointer position is different: only the newest matters. It is
 //! sent beside the events and applied only when every event before it has been.
+//! Gamepad sticks and triggers are the same: only where they are now matters,
+//! and zero is where they rest.
 //!
-//! If the link goes quiet while a key or button is held, the receiver releases
+//! If the link goes quiet while a key or button is held or a stick is pushed, the receiver releases
 //! it: a stalled or revoked connection must not leave the remote machine typing.
 //!
 //! These are state machines with no I/O; [`crate::MediaPeer`] drives them.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Events waiting for an acknowledgement. Beyond this the link is gone, and
@@ -25,6 +27,9 @@ pub const MAX_QUEUED: usize = 1024;
 const MAX_PACKET: usize = 1000;
 const VERSION: u8 = 1;
 const HAS_POINTER: u8 = 1;
+const HAS_AXES: u8 = 2;
+/// Stick and trigger axes in use at once: four pads of sixteen.
+pub const MAX_AXES: usize = 64;
 /// How long the receiver keeps keys held without hearing from the sender.
 pub const HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often the sender speaks while something is held.
@@ -62,13 +67,20 @@ pub enum InputEvent {
         x: i32,
         y: i32,
     },
+    /// Where a gamepad stick or trigger is now, set with
+    /// [`InputSender::axis`]. Pad buttons are [`InputEvent::Key`]s.
+    Axis {
+        pad: u8,
+        axis: u8,
+        value: i16,
+    },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InputError {
     #[error("too many input events are waiting for the other side")]
     Full,
-    #[error("a pointer position is set with `pointer`, not queued as an event")]
+    #[error("positions are set with `pointer` or `axis`, not queued as events")]
     NotQueueable,
 }
 
@@ -104,7 +116,7 @@ fn put_event(b: &mut BytesMut, e: InputEvent) {
             b.put_i16(dy);
         }
         // Never queued: see `InputSender::push`.
-        InputEvent::Pointer { .. } => {}
+        InputEvent::Pointer { .. } | InputEvent::Axis { .. } => {}
     }
 }
 
@@ -134,12 +146,14 @@ fn get_event(b: &mut &[u8]) -> Option<InputEvent> {
     })
 }
 
-/// What is held down: keys and buttons.
+/// What is held down: keys, buttons and pushed axes.
 #[derive(Default)]
 struct Held {
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u8>,
     at: (i32, i32),
+    /// Axes away from rest.
+    axes: BTreeMap<(u8, u8), i16>,
 }
 
 impl Held {
@@ -162,12 +176,22 @@ impl Held {
                 }
             }
             InputEvent::Pointer { x, y } => self.at = (x, y),
+            InputEvent::Axis {
+                pad,
+                axis,
+                value: 0,
+            } => {
+                self.axes.remove(&(pad, axis));
+            }
+            InputEvent::Axis { pad, axis, value } => {
+                self.axes.insert((pad, axis), value);
+            }
             InputEvent::Scroll { .. } | InputEvent::Motion { .. } => {}
         }
     }
 
     fn any(&self) -> bool {
-        !self.keys.is_empty() || !self.buttons.is_empty()
+        !self.keys.is_empty() || !self.buttons.is_empty() || !self.axes.is_empty()
     }
 }
 
@@ -179,6 +203,10 @@ pub struct InputSender {
     pointer: Option<(i32, i32)>,
     pointer_seq: u32,
     pointer_acked: u32,
+    /// Every axis ever set, at rest or not.
+    axes: BTreeMap<(u8, u8), i16>,
+    axes_seq: u32,
+    axes_acked: u32,
     held: Held,
     dirty: bool,
     last_sent: Option<Instant>,
@@ -192,7 +220,7 @@ impl InputSender {
     }
 
     pub fn push(&mut self, e: InputEvent) -> Result<(), InputError> {
-        if matches!(e, InputEvent::Pointer { .. }) {
+        if matches!(e, InputEvent::Pointer { .. } | InputEvent::Axis { .. }) {
             return Err(InputError::NotQueueable);
         }
         if self.queue.len() >= MAX_QUEUED {
@@ -211,6 +239,24 @@ impl InputSender {
         self.dirty = true;
     }
 
+    /// Set a gamepad axis. Zero is rest. Only the newest value is delivered.
+    pub fn axis(&mut self, pad: u8, axis: u8, value: i16) -> Result<(), InputError> {
+        match self.axes.get(&(pad, axis)) {
+            Some(&v) if v == value => return Ok(()),
+            None if self.axes.len() >= MAX_AXES => return Err(InputError::Full),
+            _ => {}
+        }
+        self.axes.insert((pad, axis), value);
+        self.held.apply(InputEvent::Axis { pad, axis, value });
+        self.axes_seq = self.axes_seq.wrapping_add(1);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn axes_pending(&self) -> bool {
+        self.axes_acked != self.axes_seq
+    }
+
     fn pointer_pending(&self) -> bool {
         self.pointer.is_some() && self.pointer_acked != self.pointer_seq
     }
@@ -226,7 +272,7 @@ impl InputSender {
         if self.dirty {
             return Some(now);
         }
-        let wait = if !self.queue.is_empty() || self.pointer_pending() {
+        let wait = if !self.queue.is_empty() || self.pointer_pending() || self.axes_pending() {
             self.resend_after(rtt)
         } else if self.held.any() {
             KEEPALIVE
@@ -245,10 +291,13 @@ impl InputSender {
         self.last_sent = Some(now);
         self.unanswered = self.unanswered.saturating_add(1);
 
+        // All of them while any is pushed, so each keepalive restores them.
+        let axes = self.axes_pending() || !self.held.axes.is_empty();
+        let axes_len = if axes { 5 + 4 * self.axes.len() } else { 0 };
         let mut events = BytesMut::new();
         let mut count = 0u8;
         for &e in self.queue.iter().take(usize::from(u8::MAX)) {
-            if events.len() + 32 > MAX_PACKET {
+            if events.len() + axes_len + 32 > MAX_PACKET {
                 break;
             }
             put_event(&mut events, e);
@@ -257,13 +306,22 @@ impl InputSender {
         let mut b = BytesMut::with_capacity(events.len() + 32);
         b.put_u8(VERSION);
         let pointer = self.pointer.filter(|_| self.pointer_pending());
-        b.put_u8(if pointer.is_some() { HAS_POINTER } else { 0 });
+        b.put_u8(if pointer.is_some() { HAS_POINTER } else { 0 } | if axes { HAS_AXES } else { 0 });
         if let Some((x, y)) = pointer {
             b.put_u32(self.pointer_seq);
             // The number of the last event that happened before this position.
             b.put_u32(self.acked.wrapping_add(self.queue.len() as u32));
             b.put_i32(x);
             b.put_i32(y);
+        }
+        if axes {
+            b.put_u32(self.axes_seq);
+            b.put_u8(self.axes.len() as u8);
+            for (&(pad, axis), &value) in &self.axes {
+                b.put_u8(pad);
+                b.put_u8(axis);
+                b.put_i16(value);
+            }
         }
         b.put_u32(self.acked.wrapping_add(1));
         b.put_u8(count);
@@ -273,9 +331,12 @@ impl InputSender {
 
     pub fn on_ack(&mut self, packet: &[u8]) {
         let mut p = packet;
-        let (Ok(VERSION), Ok(seq), Ok(pointer)) =
-            (p.try_get_u8(), p.try_get_u32(), p.try_get_u32())
-        else {
+        let (Ok(VERSION), Ok(seq), Ok(pointer), Ok(axes)) = (
+            p.try_get_u8(),
+            p.try_get_u32(),
+            p.try_get_u32(),
+            p.try_get_u32(),
+        ) else {
             return;
         };
         let n = seq.wrapping_sub(self.acked) as usize;
@@ -289,6 +350,10 @@ impl InputSender {
             self.pointer_acked = pointer;
             self.unanswered = 0;
         }
+        if axes == self.axes_seq {
+            self.axes_acked = axes;
+            self.unanswered = 0;
+        }
     }
 }
 
@@ -296,6 +361,7 @@ impl InputSender {
 pub struct InputReceiver {
     delivered: u32,
     pointer_seq: u32,
+    axes_seq: u32,
     held: Held,
     heard: Option<Instant>,
 }
@@ -318,7 +384,8 @@ impl InputReceiver {
         if p.try_get_u8().ok()? != VERSION {
             return None;
         }
-        let pointer = if p.try_get_u8().ok()? & HAS_POINTER != 0 {
+        let flags = p.try_get_u8().ok()?;
+        let pointer = if flags & HAS_POINTER != 0 {
             Some((
                 p.try_get_u32().ok()?,
                 p.try_get_u32().ok()?,
@@ -328,6 +395,22 @@ impl InputReceiver {
         } else {
             None
         };
+        let mut axes = Vec::new();
+        let mut axes_seq = None;
+        if flags & HAS_AXES != 0 {
+            axes_seq = Some(p.try_get_u32().ok()?);
+            let n = usize::from(p.try_get_u8().ok()?);
+            if n > MAX_AXES {
+                return None;
+            }
+            for _ in 0..n {
+                axes.push((
+                    p.try_get_u8().ok()?,
+                    p.try_get_u8().ok()?,
+                    p.try_get_i16().ok()?,
+                ));
+            }
+        }
         let first = p.try_get_u32().ok()?;
         let count = p.try_get_u8().ok()?;
         // Parse everything before changing anything: half a packet is no packet.
@@ -355,10 +438,30 @@ impl InputReceiver {
                 out.push(e);
             }
         }
-        let mut ack = BytesMut::with_capacity(9);
+        // The same state again is welcome: it restores axes that were put to
+        // rest while the sender was silent.
+        if let Some(seq) = axes_seq.filter(|s| s.wrapping_sub(self.axes_seq) < 1 << 31) {
+            let changed: Vec<_> = axes
+                .into_iter()
+                .filter(|&(pad, axis, value)| {
+                    let now = self.held.axes.get(&(pad, axis)).copied().unwrap_or(0);
+                    now != value && (value == 0 || now != 0 || self.held.axes.len() < MAX_AXES)
+                })
+                .collect();
+            if changed.len() <= room.saturating_sub(out.len()) {
+                self.axes_seq = seq;
+                for (pad, axis, value) in changed {
+                    let e = InputEvent::Axis { pad, axis, value };
+                    self.held.apply(e);
+                    out.push(e);
+                }
+            }
+        }
+        let mut ack = BytesMut::with_capacity(13);
         ack.put_u8(VERSION);
         ack.put_u32(self.delivered);
         ack.put_u32(self.pointer_seq);
+        ack.put_u32(self.axes_seq);
         Some((out, ack.freeze()))
     }
 
@@ -375,6 +478,7 @@ impl InputReceiver {
         let (x, y) = self.held.at;
         let keys = std::mem::take(&mut self.held.keys);
         let buttons = std::mem::take(&mut self.held.buttons);
+        let axes = std::mem::take(&mut self.held.axes);
         keys.into_iter()
             .map(|code| InputEvent::Key { code, down: false })
             .chain(buttons.into_iter().map(|button| InputEvent::Button {
@@ -383,6 +487,11 @@ impl InputReceiver {
                 x,
                 y,
                 seen: 0,
+            }))
+            .chain(axes.into_keys().map(|(pad, axis)| InputEvent::Axis {
+                pad,
+                axis,
+                value: 0,
             }))
             .collect()
     }
@@ -561,6 +670,36 @@ mod tests {
         tx.on_ack(&ack);
         let p = tx.poll(t0 + Duration::from_secs(1), RTT).unwrap();
         assert_eq!(rx.on_packet(&p, t0, 1).unwrap().0, vec![key(2, true)]);
+    }
+
+    #[test]
+    fn a_stick_converges_and_never_stays_pushed_by_itself() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (mut tx, mut rx) = (InputSender::new(), InputReceiver::new());
+        let axis = |value| InputEvent::Axis {
+            pad: 0,
+            axis: 1,
+            value,
+        };
+        tx.axis(0, 1, 500).unwrap();
+        let _lost = tx.poll(t0, RTT).unwrap();
+        tx.axis(0, 1, 900).unwrap();
+        let p = tx.poll(at(1), RTT).unwrap();
+        let (got, ack) = rx.on_packet(&p, at(1), 8).unwrap();
+        assert_eq!(got, vec![axis(900)]);
+        tx.on_ack(&ack);
+        // Silence puts it to rest; the sender returning pushes it again.
+        assert_eq!(rx.expire(at(1) + HOLD_TIMEOUT), vec![axis(0)]);
+        let p = tx.poll(at(2000), RTT).unwrap();
+        assert_eq!(rx.on_packet(&p, at(2000), 8).unwrap().0, vec![axis(900)]);
+        // Let go: delivered, then nothing more to say.
+        tx.axis(0, 1, 0).unwrap();
+        let p = tx.poll(at(2001), RTT).unwrap();
+        let (got, ack) = rx.on_packet(&p, at(2001), 8).unwrap();
+        assert_eq!(got, vec![axis(0)]);
+        tx.on_ack(&ack);
+        assert_eq!(tx.deadline(at(2001), RTT), None);
     }
 
     #[test]

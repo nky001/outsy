@@ -35,8 +35,8 @@ cargo install outsy       # from source, Rust 1.89 or newer
 Machines that stay connected need the services too, so use a system package from the [latest release](https://github.com/nky001/outsy/releases/latest):
 
 ```sh
-sudo apt install ./outsy_0.1.0_amd64.deb          # Debian, Ubuntu
-sudo dnf install ./outsy-0.1.0-1.x86_64.rpm       # Fedora, RHEL
+sudo apt install ./outsy_0.2.0_amd64.deb          # Debian, Ubuntu
+sudo dnf install ./outsy-0.2.0-1.x86_64.rpm       # Fedora, RHEL
 ```
 
 <details>

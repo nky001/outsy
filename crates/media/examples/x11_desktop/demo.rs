@@ -295,7 +295,9 @@ async fn desktop(
                             fake(BUTTON_RELEASE_EVENT, button, 0, 0)?;
                         }
                     }
-                    InputEvent::Scroll { .. } | InputEvent::Motion { .. } => {}
+                    InputEvent::Scroll { .. }
+                    | InputEvent::Motion { .. }
+                    | InputEvent::Axis { .. } => {}
                 }
                 x.flush()?;
             }

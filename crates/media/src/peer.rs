@@ -291,6 +291,15 @@ impl MediaPeer {
         Ok(())
     }
 
+    /// Set a gamepad stick or trigger; zero is rest. Only the newest value is
+    /// delivered.
+    pub async fn set_axis(&self, pad: u8, axis: u8, value: i16) -> Result<(), MediaError> {
+        self.flow(INPUT_FLOW).await?;
+        self.input().axis(pad, axis, value)?;
+        self.s.input_wake.notify_one();
+        Ok(())
+    }
+
     fn input(&self) -> std::sync::MutexGuard<'_, InputSender> {
         self.s.input.lock().unwrap_or_else(|e| e.into_inner())
     }

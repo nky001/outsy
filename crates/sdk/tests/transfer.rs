@@ -174,3 +174,30 @@ async fn tcp_is_used_only_when_udp_is_silent() {
     sent.unwrap();
     assert_eq!(got.unwrap(), b"through");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_comes_back_after_the_session_ends() {
+    let (server, id, client) = nodes();
+    let client = Arc::new(client);
+    let mut link = client.keep_connected(server.local_addr().unwrap(), None, &id);
+    let wait = Duration::from_secs(10);
+    let mut served = Vec::new();
+    for round in 0..3 {
+        let (c, s) =
+            tokio::time::timeout(wait, async { tokio::join!(link.next(), server.accept()) })
+                .await
+                .unwrap();
+        let (c, s) = (c.unwrap(), s.unwrap());
+        assert!(link.session().is_some());
+        if round < 2 {
+            s.close();
+            tokio::time::timeout(wait, c.closed()).await.unwrap();
+        }
+        served.push(s);
+    }
+    // Dropping the link closes what it holds.
+    drop(link);
+    tokio::time::timeout(wait, served[2].closed())
+        .await
+        .unwrap();
+}
