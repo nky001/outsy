@@ -12,15 +12,19 @@
 
 use crate::surface::{SurfaceError, TileId, MAX_TILE};
 use crate::wire::Kind;
-use crate::MediaPeer;
+use crate::{MediaError, MediaPeer};
 use bytes::Bytes;
+use outsy_sdk::OpenError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Video and audio frames a viewer may be behind before frames are skipped.
 const QUEUE: usize = 16;
+/// How often one viewer that has fallen behind may cost everyone a key frame.
+const KEY_EVERY: Duration = Duration::from_secs(1);
 
 pub type ViewerId = u64;
 
@@ -36,6 +40,10 @@ struct Viewer {
     frames: mpsc::Sender<Queued>,
     /// Missed a video frame: give it nothing until a key frame.
     need_key: Arc<AtomicBool>,
+    /// Does not accept video: never ask for key frames on its behalf.
+    no_video: Arc<AtomicBool>,
+    /// When a key frame was last asked for because it was behind.
+    asked: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -66,12 +74,17 @@ impl Broadcast {
     pub fn add(&self, peer: MediaPeer) -> ViewerId {
         let (tx, mut rx) = mpsc::channel::<Queued>(QUEUE);
         let need_key = Arc::new(AtomicBool::new(true));
+        let no_video = Arc::new(AtomicBool::new(false));
         {
             let (peer, need_key) = (peer.clone(), need_key.clone());
+            let no_video = no_video.clone();
             tokio::spawn(async move {
                 while let Some(f) = rx.recv().await {
                     let sent = peer.send(f.kind, f.pts_us, f.key, &f.data).await;
-                    if sent.is_err() && f.kind == Kind::Video {
+                    if let (Err(e), Kind::Video) = (sent, f.kind) {
+                        if matches!(e, MediaError::Open(OpenError::Denied)) {
+                            no_video.store(true, Relaxed);
+                        }
                         need_key.store(true, Relaxed);
                     }
                 }
@@ -90,6 +103,8 @@ impl Broadcast {
                 peer,
                 frames: tx,
                 need_key,
+                no_video,
+                asked: None,
             },
         );
         id
@@ -145,9 +160,15 @@ impl Broadcast {
     /// True if any viewer needs a key frame: encode one.
     pub fn take_keyframe_request(&self) -> bool {
         let mut wanted = false;
-        for v in self.lock().viewers.values() {
+        let now = Instant::now();
+        for v in self.lock().viewers.values_mut() {
             // Every viewer's request is taken, not only the first.
-            wanted |= v.peer.take_keyframe_request() | v.need_key.load(Relaxed);
+            wanted |= v.peer.take_keyframe_request();
+            let behind = v.need_key.load(Relaxed) && !v.no_video.load(Relaxed);
+            if behind && v.asked.is_none_or(|t| now - t >= KEY_EVERY) {
+                v.asked = Some(now);
+                wanted = true;
+            }
         }
         wanted
     }

@@ -51,6 +51,10 @@ struct App {
     rows: [u32; 3],
     clicked: Vec<u32>,
     typed: Vec<u8>,
+    /// An animation is running in one corner: something else to send.
+    busy: bool,
+    animated: Instant,
+    noise: u32,
 }
 
 impl App {
@@ -85,6 +89,9 @@ impl App {
             rows: [RED, GREEN, BLUE],
             clicked: Vec::new(),
             typed: Vec::new(),
+            busy: false,
+            animated: Instant::now(),
+            noise: 1,
         };
         app.draw_rows()?;
         Ok(app)
@@ -116,7 +123,28 @@ impl App {
         Ok(())
     }
 
+    /// Thirty times a second, repaint a block with noise.
+    fn animate(&mut self) -> Result {
+        if !self.busy || self.animated.elapsed() < Duration::from_millis(33) {
+            return Ok(());
+        }
+        self.animated = Instant::now();
+        for i in 0..400i16 {
+            self.noise = self.noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            self.fill(
+                400 + (i % 20) * 10,
+                300 + (i / 20) * 10,
+                10,
+                10,
+                self.noise >> 8,
+            )?;
+        }
+        self.x.flush()?;
+        Ok(())
+    }
+
     fn handle_events(&mut self) -> Result {
+        self.animate()?;
         while let Some(event) = self.x.poll_for_event()? {
             match event {
                 Event::ButtonPress(e) if e.event_x < 400 && e.event_y < 3 * ROW => {
@@ -513,6 +541,9 @@ pub async fn run() -> Result {
     // Typing: from the key press to the application's answer on the viewer.
     let codes: Vec<u8> = (0..40).map(|i| 24 + (i % 10)).collect();
     let mut delays = Vec::new();
+    app.busy = std::env::args().any(|a| a == "busy");
+    // The pointer rests by the answer, as it would by a text cursor.
+    user.move_pointer(ANSWER.0.into(), ANSWER.1.into()).await?;
     for (i, &code) in codes.iter().enumerate() {
         let want = ANSWERS[(i + 1) % ANSWERS.len()];
         let at = (usize::from(ANSWER.1 as u16) + 20) * usize::from(WIDTH) + ANSWER.0 as usize + 20;
@@ -528,6 +559,7 @@ pub async fn run() -> Result {
             delays.push(pressed.elapsed().as_secs_f64() * 1000.0);
         }
     }
+    app.busy = false;
     check("every key arrives, once and in order", app.typed == codes);
     check(
         "every answer is seen by the viewer",

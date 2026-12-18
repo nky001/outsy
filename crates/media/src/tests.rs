@@ -565,4 +565,15 @@ mod many_viewers {
         b.session().close();
         assert_eq!(screen.viewers(), 2);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_without_video_does_not_force_key_frames_on_the_rest() {
+        let screen = Broadcast::new();
+        let ((peer, _p), _other) = pair(|s| s != crate::VIDEO).await;
+        screen.add(peer);
+        assert!(screen.take_keyframe_request(), "a new viewer needs one");
+        screen.send(Kind::Video, 0, true, Bytes::from_static(b"key"));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!screen.take_keyframe_request());
+    }
 }

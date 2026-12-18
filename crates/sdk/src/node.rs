@@ -58,6 +58,17 @@ impl Config {
     }
 }
 
+/// How a session's packets travel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Path {
+    Udp,
+    /// Through a [`crate::tcp::serve`] relay, because UDP got no answer.
+    Tcp,
+}
+
+/// How long UDP may stay silent before TCP is tried.
+const UDP_PATIENCE: Duration = Duration::from_secs(3);
+
 /// An endpoint that can open sessions to peers and accept sessions from them.
 /// Strict hybrid key agreement (X25519MLKEM768) and certificate checks are the
 /// same as for the tunnel; there is no weaker mode.
@@ -108,6 +119,42 @@ impl Node {
             return Err(Error::WrongPeer);
         }
         Ok(start(&self.cfg, conn, peer.to_owned()))
+    }
+
+    /// Connect over UDP, or through the TCP relay at `relay` if UDP gets no
+    /// answer. A peer that answers and is refused is not retried. The path is
+    /// chosen once, when the session is made.
+    pub async fn connect_or_relay(
+        &self,
+        addr: SocketAddr,
+        relay: SocketAddr,
+        peer: &str,
+    ) -> Result<(Session, Path), Error> {
+        if let Ok(direct) = tokio::time::timeout(UDP_PATIENCE, self.connect(addr, peer)).await {
+            return direct.map(|s| (s, Path::Udp));
+        }
+        let failed = |e: std::io::Error| Error::Connect(format!("tcp relay: {e}"));
+        let (local, carrier) = tokio::time::timeout(HANDSHAKE_TIMEOUT, crate::tcp::dial(relay))
+            .await
+            .map_err(|_| Error::Connect("tcp relay: timed out".into()))?
+            .map_err(failed)?;
+        match self.connect(local, peer).await {
+            Ok(session) => {
+                // The carrier lives exactly as long as the session.
+                let conn = session.connection().clone();
+                tokio::spawn(async move {
+                    conn.closed().await;
+                    // Let the close reach the peer before the path goes.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    carrier.abort();
+                });
+                Ok((session, Path::Tcp))
+            }
+            Err(e) => {
+                carrier.abort();
+                Err(e)
+            }
+        }
     }
 
     /// The next peer that connected and passed the handshake. `None` after

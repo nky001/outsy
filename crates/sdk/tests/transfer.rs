@@ -1,6 +1,6 @@
 //! Files, clipboard and the TCP fallback over real sessions.
 
-use outsy_sdk::{files, tcp, Config, Node, Session};
+use outsy_sdk::{files, tcp, Config, Node, Path, Session};
 use outsy_transport::{Admit, Identity};
 use outsy_trust::{DeviceKey, TenantSecrets};
 use std::path::PathBuf;
@@ -140,4 +140,37 @@ async fn a_session_works_through_tcp_when_udp_cannot_be_used() {
     sent.unwrap();
     assert_eq!(got.unwrap(), big);
     path.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_is_used_only_when_udp_is_silent() {
+    let (server, id, client) = nodes();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = listener.local_addr().unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(tcp::serve(listener, addr, 4));
+
+    let (c, s) = tokio::join!(client.connect_or_relay(addr, relay, &id), server.accept());
+    assert_eq!(c.unwrap().1, Path::Udp);
+    drop(s);
+
+    // A firewall that swallows UDP.
+    let hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blocked = hole.local_addr().unwrap();
+    let (c, s) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            client.connect_or_relay(blocked, relay, &id),
+            server.accept()
+        )
+    })
+    .await
+    .unwrap();
+    let ((c, path), s) = (c.unwrap(), s.unwrap());
+    assert_eq!(path, Path::Tcp);
+    let (sent, got) = tokio::join!(files::send_bytes(&c, "clipboard", b"through"), async {
+        let incoming = s.accept_stream().await.unwrap();
+        files::receive_bytes(incoming, 64).await
+    });
+    sent.unwrap();
+    assert_eq!(got.unwrap(), b"through");
 }

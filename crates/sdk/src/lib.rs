@@ -50,7 +50,7 @@ pub mod tcp;
 pub mod wire;
 
 pub use metrics::PathMetrics;
-pub use node::{Config, Error, Node};
+pub use node::{Config, Error, Node, Path};
 pub use outsy_qos::{Budget, Class, ClassStats};
 pub use policy::PolicyAuthorizer;
 pub use session::{Authorizer, Datagram, Flow, FlowSpec, Incoming, SendError, Session, DENIED};

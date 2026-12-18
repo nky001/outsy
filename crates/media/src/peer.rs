@@ -104,6 +104,8 @@ struct Shared {
     surface: Mutex<SurfaceSender>,
     surface_wake: Notify,
     recent_audio: Mutex<VecDeque<Bytes>>,
+    /// When the peer last refused each flow.
+    refused: Mutex<[Option<Instant>; 8]>,
     input: Mutex<InputSender>,
     input_wake: Notify,
     seq: [AtomicU32; 3],
@@ -172,6 +174,7 @@ impl MediaPeer {
             cfg,
             flows: Default::default(),
             recent_audio: Mutex::default(),
+            refused: Mutex::default(),
             input: Mutex::default(),
             input_wake: Notify::new(),
             surface: Mutex::default(),
@@ -364,6 +367,7 @@ impl MediaPeer {
     }
 }
 
+const ASK_AGAIN: Duration = Duration::from_secs(2);
 const CTL_FLOW: usize = 3;
 const INPUT_FLOW: usize = 4;
 const INPUT_ACK_FLOW: usize = 5;
@@ -390,7 +394,20 @@ async fn flow_for(s: &Shared, i: usize) -> Result<Arc<Flow>, OpenError> {
         // Each acknowledges a different tile, so none replaces another.
         _ => FlowSpec::interactive(SURFACE_ACK),
     };
-    let f = Arc::new(s.session.open_flow(spec).await?);
+    // A refusal may be lifted later, but asking again at once is no use.
+    let refused = |s: &Shared| s.refused.lock().unwrap_or_else(|e| e.into_inner())[i];
+    if refused(s).is_some_and(|t| t.elapsed() < ASK_AGAIN) {
+        return Err(OpenError::Denied);
+    }
+    let f = match s.session.open_flow(spec).await {
+        Ok(f) => Arc::new(f),
+        Err(e) => {
+            if e == OpenError::Denied {
+                s.refused.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(Instant::now());
+            }
+            return Err(e);
+        }
+    };
     *slot = Some(f.clone());
     Ok(f)
 }
@@ -599,7 +616,8 @@ async fn receive_task(
                     s.surface
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .on_ack(&d.payload);
+                        .on_ack(&d.payload, d.received);
+                    s.surface_wake.notify_one();
                 }
                 _ => {}
             }

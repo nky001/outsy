@@ -9,7 +9,9 @@
 //! * a tile that changed again meanwhile is never resent in its old form;
 //! * an older tile can never overwrite a newer one;
 //! * tiles near the focus (the pointer, the text cursor) go first, and twice
-//!   while the path is losing packets.
+//!   while the path is losing packets;
+//! * only about what the path can deliver soon is in flight, so that the rest
+//!   waits here, where it can still be reordered and replaced.
 //!
 //! The content of a tile is the application's: any encoding that needs no
 //! other tile. These are state machines with no I/O; [`crate::MediaPeer`]
@@ -65,6 +67,16 @@ pub enum SurfaceError {
     TooLarge(usize),
 }
 
+struct Flight {
+    sent: Instant,
+    bytes: usize,
+    /// Sent more than once: its acknowledgement cannot be timed.
+    resent: bool,
+}
+
+/// After this a copy on the wire is taken for lost and stops counting.
+const FORGET: Duration = Duration::from_millis(500);
+
 struct Sending {
     version: u32,
     data: Bytes,
@@ -74,12 +86,42 @@ struct Sending {
     tries: u32,
 }
 
-#[derive(Default)]
+/// Bytes unacknowledged at once: where it starts, and its bounds.
+const WINDOW_START: usize = 16 * 1024;
+const WINDOW_MIN: usize = 4 * 1024;
+const WINDOW_MAX: usize = 8 << 20;
+/// Waiting beyond the fastest acknowledgement seen that means a queue.
+const QUEUEING: Duration = Duration::from_millis(30);
+
 pub struct SurfaceSender {
+    window: usize,
+    fastest: Option<Duration>,
+    shrunk: Option<Instant>,
+    /// What is on the wire, by tile and version. Kept apart from the tiles: a
+    /// tile that changes again does not take its old copy off the wire.
+    flight: BTreeMap<(TileId, u32), Flight>,
+    /// Smoothed time from sending a tile to its acknowledgement.
+    typical: Option<Duration>,
     tiles: BTreeMap<TileId, Sending>,
     waiting: BTreeSet<TileId>,
     focus: Option<TileId>,
     last_loss: Option<Instant>,
+}
+
+impl Default for SurfaceSender {
+    fn default() -> Self {
+        Self {
+            window: WINDOW_START,
+            fastest: None,
+            shrunk: None,
+            flight: BTreeMap::new(),
+            typical: None,
+            tiles: BTreeMap::new(),
+            waiting: BTreeSet::new(),
+            focus: None,
+            last_loss: None,
+        }
+    }
 }
 
 /// How long after a resend the path still counts as losing packets.
@@ -136,17 +178,40 @@ impl SurfaceSender {
 
     /// When `poll` next has something, if anything is unacknowledged.
     pub fn deadline(&self, now: Instant, rtt: Duration) -> Option<Instant> {
+        // Unsent tiles can go when the window has room; otherwise it is an
+        // acknowledgement or a timeout that comes next.
+        let room = self.in_flight(now) < self.window;
+        let rtt = self.round_trip(rtt);
         self.waiting
             .iter()
             .filter_map(|id| self.tiles.get(id))
-            .map(|t| t.sent.map_or(now, |s| s + Self::resend_after(rtt, t.tries)))
+            .filter_map(|t| match t.sent {
+                Some(s) => Some(s + Self::resend_after(rtt, t.tries)),
+                None => room.then_some(now),
+            })
             .min()
+    }
+
+    /// How long a copy sent once is expected to take to be acknowledged.
+    fn round_trip(&self, rtt: Duration) -> Duration {
+        self.typical.map_or(rtt, |t| t.max(rtt))
+    }
+
+    fn in_flight(&self, now: Instant) -> usize {
+        self.flight
+            .values()
+            .filter(|f| now.saturating_duration_since(f.sent) < FORGET)
+            .map(|f| f.bytes)
+            .sum()
     }
 
     /// Packets to send now, about `budget` bytes of them. One tile is always
     /// allowed, however large, so that nothing can stay unsent.
     pub fn poll(&mut self, now: Instant, rtt: Duration, budget: usize) -> Vec<Bytes> {
         let focus = self.focus;
+        self.flight
+            .retain(|_, f| now.saturating_duration_since(f.sent) < FORGET);
+        let rtt = self.round_trip(rtt);
         let mut due: Vec<(u16, Instant, TileId)> = self
             .waiting
             .iter()
@@ -163,6 +228,7 @@ impl SurfaceSender {
 
         let mut out = Vec::new();
         let mut used = 0;
+        let mut flying = self.in_flight(now);
         for (near, _, id) in due {
             let Some(t) = self.tiles.get_mut(&id) else {
                 continue;
@@ -170,9 +236,24 @@ impl SurfaceSender {
             if used > 0 && used + t.data.len() > budget {
                 break;
             }
+            // Where the user is working may go past the window.
+            let close = focus.is_some() && near <= 1;
+            let limit = if close { 2 * self.window } else { self.window };
+            if flying > 0 && flying + t.data.len() > limit {
+                continue;
+            }
+            flying += t.data.len();
             if t.sent.is_some() {
                 self.last_loss = Some(now);
             }
+            self.flight.insert(
+                (id, t.version),
+                Flight {
+                    sent: now,
+                    bytes: t.data.len(),
+                    resent: t.tries > 0,
+                },
+            );
             t.sent = Some(now);
             t.tries = t.tries.saturating_add(1);
             let lossy = self
@@ -204,7 +285,7 @@ impl SurfaceSender {
         out
     }
 
-    pub fn on_ack(&mut self, packet: &[u8]) {
+    pub fn on_ack(&mut self, packet: &[u8], now: Instant) {
         let mut p = packet;
         let (Ok(VERSION), Ok(col), Ok(row), Ok(version)) = (
             p.try_get_u8(),
@@ -220,6 +301,25 @@ impl SurfaceSender {
                 t.acked = true;
                 self.waiting.remove(&id);
             }
+        }
+        if let Some(f) = self.flight.remove(&(id, version)) {
+            if !f.resent {
+                self.timed(now, now.saturating_duration_since(f.sent), f.bytes);
+            }
+        }
+    }
+
+    /// Grow the window while acknowledgements are prompt, shrink it when they
+    /// start to wait in a queue.
+    fn timed(&mut self, now: Instant, took: Duration, bytes: usize) {
+        let fastest = self.fastest.map_or(took, |f| f.min(took));
+        self.fastest = Some(fastest);
+        self.typical = Some(self.typical.map_or(took, |t| (t * 7 + took) / 8));
+        if took <= fastest + QUEUEING {
+            self.window = (self.window + bytes).min(WINDOW_MAX);
+        } else if self.shrunk.is_none_or(|s| now >= s + took) {
+            self.shrunk = Some(now);
+            self.window = (self.window * 3 / 4).max(WINDOW_MIN);
         }
     }
 }
@@ -357,7 +457,7 @@ mod tests {
                 wire = later;
                 for (_, forward, p) in due {
                     if !forward {
-                        tx.on_ack(&p);
+                        tx.on_ack(&p, now);
                         continue;
                     }
                     let (tile, ack) = rx.on_packet(&p, true);
@@ -408,6 +508,41 @@ mod tests {
     }
 
     #[test]
+    fn a_growing_queue_keeps_tiles_here_and_the_focus_still_gets_out() {
+        let t0 = Instant::now();
+        let mut tx = SurfaceSender::new();
+        let mut rx = SurfaceReceiver::new();
+        for col in 0..100 {
+            tx.update(id(col, 0), Bytes::from(vec![0; 1000]), t0)
+                .unwrap();
+        }
+        let first = tx.poll(t0, RTT, usize::MAX);
+        assert_eq!(first.len(), WINDOW_START / 1000, "no more than the window");
+        assert!(tx.poll(t0, RTT, usize::MAX).is_empty());
+        // Changing what is queued does not free the wire.
+        for col in 0..16 {
+            tx.update(id(col, 0), Bytes::from(vec![1; 1000]), t0)
+                .unwrap();
+        }
+        assert!(tx.poll(t0, RTT, usize::MAX).is_empty());
+        // Acknowledgements that take longer and longer shrink it.
+        for (i, p) in first.iter().enumerate() {
+            let ack = rx.on_packet(p, true).1.unwrap();
+            let late = if i == 0 { 40 } else { 40 + 100 * i as u64 };
+            tx.on_ack(&ack, t0 + Duration::from_millis(late));
+        }
+        assert!(tx.window < WINDOW_START + 2000, "{}", tx.window);
+        // A full window does not stop what the user is looking at.
+        let later = t0 + Duration::from_secs(5);
+        let _ = tx.poll(later, RTT, usize::MAX);
+        tx.focus(id(0, 9));
+        tx.update(id(0, 9), Bytes::from_static(b"typed"), later)
+            .unwrap();
+        let p = tx.poll(later, RTT, usize::MAX);
+        assert!(p.iter().any(|p| p.ends_with(b"typed")));
+    }
+
+    #[test]
     fn only_what_is_on_screen_now_is_current() {
         let t0 = Instant::now();
         let mut tx = SurfaceSender::new();
@@ -438,7 +573,7 @@ mod tests {
                 p.extend_from_slice(&2u16.to_be_bytes());
             }
             let _ = rx.on_packet(&p, true);
-            tx.on_ack(&p);
+            tx.on_ack(&p, Instant::now());
         }
         assert!(rx.tiles.len() <= MAX_TILES);
     }

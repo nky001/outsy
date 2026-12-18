@@ -67,7 +67,12 @@ async fn pump(tcp: TcpStream, udp: UdpSocket, peer: Option<SocketAddr>) -> io::R
         async move {
             let mut buf = vec![0; usize::from(u16::MAX)];
             loop {
-                let (n, from) = udp.recv_from(&mut buf).await?;
+                let (n, from) = match udp.recv_from(&mut buf).await {
+                    Ok(got) => got,
+                    // Windows reports an earlier undeliverable datagram here.
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e),
+                };
                 let expected = *learned.borrow();
                 match expected {
                     None => {
@@ -106,7 +111,16 @@ async fn pump(tcp: TcpStream, udp: UdpSocket, peer: Option<SocketAddr>) -> io::R
 pub async fn serve(listener: TcpListener, node: SocketAddr, limit: usize) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(limit));
     loop {
-        let (tcp, from) = listener.accept().await?;
+        let (tcp, from) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // Out of descriptors, or a caller that gave up: neither should
+            // end the relay for everyone else.
+            Err(e) => {
+                tracing::warn!(error = %e, "tcp relay: accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -122,7 +136,13 @@ pub async fn serve(listener: TcpListener, node: SocketAddr, limit: usize) -> io:
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
-        let udp = UdpSocket::bind(local).await?;
+        let udp = match UdpSocket::bind(local).await {
+            Ok(udp) => udp,
+            Err(e) => {
+                tracing::warn!(error = %e, "tcp relay: no socket for this caller");
+                continue;
+            }
+        };
         tokio::spawn(async move {
             if let Err(e) = pump(tcp, udp, Some(to)).await {
                 tracing::debug!(%from, error = %e, "tcp relay ended");
