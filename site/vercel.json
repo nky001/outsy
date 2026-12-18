@@ -1,4 +1,11 @@
 {
+  "redirects": [
+    {
+      "source": "/download/:file(.*0\\.1\\.0.*)",
+      "destination": "https://github.com/nky001/outsy/releases/download/v0.1.0/:file",
+      "permanent": false
+    }
+  ],
   "cleanUrls": false,
   "trailingSlash": true,
   "headers": [
