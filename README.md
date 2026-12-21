@@ -147,7 +147,14 @@ Device certificates on a hybrid network carry an ML-DSA-65 key as well, and ever
 
 Without a TPM, the device key can be sealed with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
 
-Release files carry a Sigstore attestation: `gh attestation verify outsy_0.3.0_amd64.deb --repo nky001/outsy`.
+Release files carry a Sigstore attestation: `gh attestation verify outsy_0.3.0_amd64.deb --repo nky001/outsy`. `SHA256SUMS` is also signed with the maintainer's Minisign 2 key (SLH-DSA, a post-quantum signature), which is kept off GitHub. Check it with minisign 2.0 or later, or with `pipx run minisign2`, then check the files against it:
+
+```sh
+minisign -V -m SHA256SUMS -x SHA256SUMS.minisig2 -P U0ztcKr1AoZzj62eCGzfXGwmPmirEeKDzICwcftAyR3Zh2SEqsOfzVeB
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+The key is also in [packaging/minisign.pub](packaging/minisign.pub).
 </details>
 
 <details>
@@ -173,7 +180,7 @@ Four TCP streams for six seconds between isolated networks on one laptop. This c
 - TPM keys are not yet released. The device key stays inside the TPM, but an operator or issuer key sealed with `outsy tpm seal` is decrypted into memory while the coordinator runs; TPMs cannot sign with Ed25519 or ML-DSA. The owner hierarchy must have no password, and TPM keys have been tested against swtpm, not yet against hardware chips. A key sealed with `systemd-creds` is likewise decrypted into memory.
 - Nodes run on Linux. On Windows you get the command line, or a node inside WSL2. There are no macOS or phone apps.
 - Hybrid signatures cover policies, operator certificates and, not yet released, device certificates and the handshake. Service certificates issued before `add-pq` stay classical until you reissue them. Beside a software key the ML-DSA seed is a plain file (0600); beside a TPM key it is sealed to the TPM.
-- There is no apt repository yet, and the Rust API may change before 1.0.
+- There is no apt repository yet, and the Rust API may change before 1.0. minisign before 2.0, including the one Ubuntu 24.04 packages, cannot check the release signature; use the Sigstore attestation there.
 - There has been no independent security audit. Report problems as described in [SECURITY.md](SECURITY.md).
 
 ## Develop
