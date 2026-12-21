@@ -29,6 +29,9 @@ pub const KX_GROUP: &str = "X25519MLKEM768";
 pub const AUTH_PROFILE: &str = "x509-ecdsa-p384 (classical)";
 /// The same, for a certificate that also carries an ML-DSA-65 key.
 pub const HYBRID_AUTH_PROFILE: &str = "x509-ecdsa-p384 + ml-dsa-65 (hybrid)";
+/// A device key held in a TPM, alone or with ML-DSA-65.
+pub const TPM_AUTH_PROFILE: &str = "x509-ecdsa-p256 in TPM (classical)";
+pub const TPM_HYBRID_AUTH_PROFILE: &str = "x509-ecdsa-p256 in TPM + ml-dsa-65 (hybrid)";
 
 pub const POLICY_VERSION: u32 = 1;
 

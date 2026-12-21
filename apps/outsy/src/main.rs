@@ -80,6 +80,10 @@ enum Cmd {
         /// Fingerprint obtained over a trusted channel; the bundle must match.
         #[arg(long)]
         fingerprint: Option<String>,
+        /// Make the device key inside a TPM (default /dev/tpmrm0), which it
+        /// never leaves.
+        #[arg(long, num_args = 0..=1, default_missing_value = outsy_trust::tpm::DEFAULT_DEVICE)]
+        tpm: Option<String>,
     },
     /// Remove a node from the tenant (then sign and deliver the policy).
     Revoke { node: String },
@@ -88,10 +92,17 @@ enum Cmd {
         /// Name to write into a new node.toml.
         #[arg(long)]
         name: Option<String>,
+        /// Make the device key inside a TPM (default /dev/tpmrm0), which it
+        /// never leaves.
+        #[arg(long, num_args = 0..=1, default_missing_value = outsy_trust::tpm::DEFAULT_DEVICE)]
+        tpm: Option<String>,
     },
     /// Online keys that act for the root within limits.
     #[command(subcommand)]
     Operator(OperatorCmd),
+    /// Keys and secrets bound to this machine's TPM.
+    #[command(subcommand)]
+    Tpm(TpmCmd),
     /// Who is a member.
     #[command(subcommand)]
     Member(MemberCmd),
@@ -236,6 +247,20 @@ enum InviteCmd {
         /// Application data to carry in the token, key=value (repeatable).
         #[arg(long = "app", requires = "token")]
         app: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TpmCmd {
+    /// Seal a secret file (operator.json, a coordinator's issuer.json or service
+    /// key) to this TPM, in place unless --out is given. outsy-control and
+    /// outsy-relay unseal it when they start; a copy is useless elsewhere.
+    Seal {
+        file: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value = outsy_trust::tpm::DEFAULT_DEVICE)]
+        device: String,
     },
 }
 
@@ -490,6 +515,10 @@ enum IdentityCmd {
         /// request is written beside the CSR, as `<csr>.pq`.
         #[arg(long)]
         hybrid: bool,
+        /// Make the device key inside a TPM (default /dev/tpmrm0), which it
+        /// never leaves.
+        #[arg(long, num_args = 0..=1, default_missing_value = outsy_trust::tpm::DEFAULT_DEVICE)]
+        tpm: Option<String>,
     },
     /// Install the issued certificate chain and the tenant trust bundle.
     Install {
@@ -620,6 +649,7 @@ fn main() {
             server_name,
             bundle,
             fingerprint,
+            tpm,
         } => {
             if !invite_stdin {
                 fail(Code::Invalid, "pass --invite-stdin and pipe the invite secret in (secrets are never accepted on the command line)");
@@ -638,9 +668,22 @@ fn main() {
             } else {
                 eprintln!("note: no --fingerprint given; the bundle is trusted as delivered (fingerprint {})", b.fingerprint());
             }
-            members::enroll(&paths, &b, control, &server_name, inv);
+            members::enroll(&paths, &b, control, &server_name, inv, tpm.as_deref());
         }
-        Cmd::Join { name } => members::join(&paths, name.as_deref()),
+        Cmd::Tpm(TpmCmd::Seal { file, out, device }) => {
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| fail(Code::NotFound, &format!("{}: {e}", file.display())));
+            if outsy_trust::tpm::is_sealed(&text) {
+                fail(Code::Invalid, "already sealed");
+            }
+            let sealed = outsy_trust::tpm::seal(&device, text.as_bytes())
+                .unwrap_or_else(|e| fail(Code::Unsupported, &e.to_string()));
+            let out = out.unwrap_or(file);
+            outsy_node::state::write_atomic(&out, sealed.as_bytes(), true)
+                .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+            println!("sealed to {device}: {}", out.display());
+        }
+        Cmd::Join { name, tpm } => members::join(&paths, name.as_deref(), tpm.as_deref()),
         Cmd::Operator(OperatorCmd::Issue {
             scopes,
             valid_for,
@@ -824,7 +867,11 @@ fn main() {
                 }
             }
         }
-        Cmd::Identity(IdentityCmd::Init { csr_out, hybrid }) => {
+        Cmd::Identity(IdentityCmd::Init {
+            csr_out,
+            hybrid,
+            tpm,
+        }) => {
             let store = Store::new(&paths.state);
             if store.identity().is_ok() {
                 fail(
@@ -832,8 +879,11 @@ fn main() {
                     "this node already has an identity; refusing to replace it",
                 );
             }
-            let key = outsy_trust::DeviceKey::generate()
-                .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+            let key = match tpm.as_deref() {
+                Some(device) => outsy_trust::DeviceKey::generate_tpm(device),
+                None => outsy_trust::DeviceKey::generate(),
+            }
+            .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             let (key_pem, csr, pq) = outsy_trust::hybrid::request(&key.to_pem(), hybrid)
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             let id = key.node_id();

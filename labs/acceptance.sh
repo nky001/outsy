@@ -12,7 +12,7 @@ export LAB=${LAB:-/tmp/outsy-lab}
 SKIP_CARGO=0
 [ "${1:-}" = "--skip-cargo" ] && { SKIP_CARGO=1; shift; }
 SCRIPTS=("$@")
-[ ${#SCRIPTS[@]} -eq 0 ] && SCRIPTS=(static-two-site overlap-and-failures failure-paths operator-workflow relay-control membership nat hybrid operator-safety ops)
+[ ${#SCRIPTS[@]} -eq 0 ] && SCRIPTS=(static-two-site overlap-and-failures failure-paths operator-workflow relay-control membership nat hybrid tpm operator-safety ops)
 : >"$OUT/acceptance.jsonl"
 
 add() { # add <area> <case> <status> <detail>
@@ -35,7 +35,7 @@ area_of() {
   case $1 in
     relay-*|rly-*|cc-*|ctl-*|dep-*|enroll-*) echo DEP-01;;
     path-*) echo PATH-01;;
-    rev-*|exp-*|rst-*|trust-*|enr-*|mem-*|op-*|tok-*|psh-*|adr-*|sdk-*|key-*|nat-*|load-*|ha-*|api-*|hyb-*|clk-*|cert-*|adm-*) echo TRUST-01;;
+    rev-*|exp-*|rst-*|trust-*|enr-*|mem-*|op-*|tok-*|psh-*|adr-*|sdk-*|key-*|nat-*|load-*|ha-*|api-*|hyb-*|clk-*|tpm-*|cert-*|adm-*) echo TRUST-01;;
     ops-*|safe-*) echo OPS-01;;
     hw-*) echo HW-01;;
     *) echo LAN-01;;

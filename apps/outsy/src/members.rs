@@ -24,6 +24,7 @@ pub fn enroll(
     control: SocketAddr,
     server_name: &str,
     inv: InviteSecret,
+    tpm: Option<&str>,
 ) {
     let store = Store::new(&paths.state);
     if store.identity().is_ok() {
@@ -32,8 +33,11 @@ pub fn enroll(
             "this node already has an identity; refusing to replace it",
         );
     }
-    let key =
-        outsy_trust::DeviceKey::generate().unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+    let key = match tpm {
+        Some(device) => outsy_trust::DeviceKey::generate_tpm(device),
+        None => outsy_trust::DeviceKey::generate(),
+    }
+    .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
     let node_id = key.node_id();
     // On a hybrid network the device gets an ML-DSA-65 key as well.
     let (key_pem, csr_pem, pq) = outsy_trust::hybrid::request(&key.to_pem(), b.pq_signer.is_some())
@@ -106,7 +110,7 @@ fn read_token() -> String {
     line
 }
 
-pub fn join(paths: &Paths, name: Option<&str>) {
+pub fn join(paths: &Paths, name: Option<&str>, tpm: Option<&str>) {
     // Checksum and expiry are settled before anything leaves this machine, and
     // the connection is checked against the token's root before anything is sent.
     let t = JoinToken::parse(&read_token(), wall_secs())
@@ -123,7 +127,7 @@ pub fn join(paths: &Paths, name: Option<&str>) {
                 &format!("cannot resolve {}", t.control.join(", ")),
             )
         });
-    enroll(paths, &t.trust, control, &t.server_name, inv);
+    enroll(paths, &t.trust, control, &t.server_name, inv, tpm);
     if !paths.config.exists() {
         let name = name
             .map(str::to_string)

@@ -300,6 +300,21 @@ impl Member {
     /// Enroll with a join token and write the identity into `dir`. The token is
     /// checked, and the coordinator authenticated, before anything is sent.
     pub async fn join(dir: &Path, token: &str) -> Result<String, MemberError> {
+        Self::join_with_key(dir, token, None).await
+    }
+
+    /// `join`, with the device key made inside the TPM at `device` (for
+    /// example `/dev/tpmrm0`). A copy of `dir` is then of no use without that
+    /// TPM.
+    pub async fn join_tpm(dir: &Path, token: &str, device: &str) -> Result<String, MemberError> {
+        Self::join_with_key(dir, token, Some(device)).await
+    }
+
+    async fn join_with_key(
+        dir: &Path,
+        token: &str,
+        tpm: Option<&str>,
+    ) -> Result<String, MemberError> {
         let t = JoinToken::parse(token, wall_secs())
             .map_err(|e| MemberError::Refused(e.to_string()))?;
         let store = Store::new(dir);
@@ -307,7 +322,11 @@ impl Member {
             return Err(MemberError::State("this directory already has one".into()));
         }
         let invite = InviteSecret::parse(&t.invite).map_err(state)?;
-        let key = DeviceKey::generate().map_err(state)?;
+        let key = match tpm {
+            Some(device) => DeviceKey::generate_tpm(device),
+            None => DeviceKey::generate(),
+        }
+        .map_err(state)?;
         let node_id = key.node_id();
         // On a hybrid network the device gets an ML-DSA key as well.
         let (key_pem, csr_pem, pq) =

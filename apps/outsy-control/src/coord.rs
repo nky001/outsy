@@ -38,6 +38,8 @@ pub struct Coord {
     bundle: TrustBundle,
     operator: Option<(OperatorCredential, OperatorCert)>,
     issuer: RwLock<IssuerCredential>,
+    /// The issuer file as last read, sealed or not.
+    issuer_file: Mutex<String>,
     certificate: RwLock<String>,
     inner: Mutex<Inner>,
     compiled: RwLock<Option<Arc<Compiled>>>,
@@ -95,6 +97,7 @@ impl Coord {
             bundle,
             operator,
             issuer: RwLock::new(issuer),
+            issuer_file: Mutex::new(String::new()),
             certificate: RwLock::new(String::new()),
             inner: Mutex::new(Inner { base, claims }),
             compiled: RwLock::new(None),
@@ -217,7 +220,19 @@ impl Coord {
     }
 
     pub fn reload_issuer(&self) {
-        let next = std::fs::read_to_string(self.dir.join("issuer.json"))
+        // Unsealing takes the TPM: only when the file changed.
+        let Ok(raw) = std::fs::read_to_string(self.dir.join("issuer.json")) else {
+            return;
+        };
+        {
+            let mut seen = self.issuer_file.lock().unwrap_or_else(|e| e.into_inner());
+            if *seen == raw {
+                return;
+            }
+            *seen = raw.clone();
+        }
+        let next = outsy_trust::tpm::open_secret(&raw)
+            .map_err(|e| tracing::warn!("issuer.json: {e}"))
             .ok()
             .and_then(|s| serde_json::from_str::<IssuerCredential>(&s).ok());
         if let Some(next) = next {

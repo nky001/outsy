@@ -16,6 +16,7 @@ pub mod hybrid;
 pub mod kx;
 pub mod lowlat;
 pub mod metrics;
+pub mod tpm;
 mod verify;
 
 use outsy_model::{ALPN_CONTROL, ALPN_PEER, ALPN_RELAY};
@@ -50,7 +51,10 @@ pub const FRAME_PONG: u8 = 2;
 #[derive(Clone)]
 pub struct Identity {
     pub chain: Vec<CertificateDer<'static>>,
+    /// The private key, PKCS#8; empty when a TPM holds it.
     pub key_pkcs8: Vec<u8>,
+    /// The key, when it lives in a TPM.
+    pub tpm: Option<Arc<outsy_trust::tpm::TpmKey>>,
     /// ML-DSA-65 seed whose key the leaf certificate carries: the handshake
     /// is then signed with both keys.
     pub pq_seed: Option<[u8; 32]>,
@@ -72,6 +76,7 @@ impl Identity {
         Ok(Self {
             chain,
             key_pkcs8: key.pkcs8_der(),
+            tpm: key.tpm(),
             pq_seed: seed,
             pq_trust: None,
         })
@@ -96,11 +101,15 @@ impl Identity {
         &self,
         prov: &rustls::crypto::CryptoProvider,
     ) -> Result<Arc<rustls::sign::CertifiedKey>, TransportError> {
-        let der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key_pkcs8.clone()));
-        let classical = prov
-            .key_provider
-            .load_private_key(der)
-            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let classical: Arc<dyn rustls::sign::SigningKey> = match &self.tpm {
+            Some(k) => Arc::new(tpm::TpmSigningKey(k.clone())),
+            None => {
+                let der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key_pkcs8.clone()));
+                prov.key_provider
+                    .load_private_key(der)
+                    .map_err(|e| TransportError::Tls(e.to_string()))?
+            }
+        };
         let key: Arc<dyn rustls::sign::SigningKey> = match self.pq_seed {
             Some(seed) if self.is_hybrid() => Arc::new(hybrid::HybridKey::new(classical, seed)),
             _ => classical,
@@ -450,7 +459,9 @@ pub fn reload_server_certificate_pq(
     if chain == *served {
         return Ok(false);
     }
-    let id = Identity::from_pem(&chain, &std::fs::read_to_string(key)?)?.with_pq_trust(pq);
+    let key_pem =
+        outsy_trust::tpm::read_secret(key).map_err(|e| TransportError::Tls(e.to_string()))?;
+    let id = Identity::from_pem(&chain, &key_pem)?.with_pq_trust(pq);
     let tls = tls_pair(root_der, &id, admit, &Tuning::default(), None)?;
     ep.set_server_config(Some(tls.server));
     *served = chain;

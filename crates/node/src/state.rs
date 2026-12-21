@@ -207,11 +207,18 @@ impl Store {
             self.write("identity/key.pem", classical.as_bytes(), true)?;
         }
         match seed {
-            Some(seed) => self.write(
-                "identity/pq.pem",
-                outsy_trust::hybrid::seed_pem(&seed).as_bytes(),
-                true,
-            )?,
+            Some(seed) => {
+                let pem = outsy_trust::hybrid::seed_pem(&seed);
+                // Beside a TPM key the seed is sealed to the same TPM, so a
+                // copy of the disk holds neither key in usable form.
+                let stored = match outsy_trust::tpm::is_tpm_key(&classical) {
+                    true => outsy_trust::tpm::TpmKey::from_pem(&classical)
+                        .and_then(|k| outsy_trust::tpm::seal(k.device(), pem.as_bytes()))
+                        .map_err(|e| StateError::Io("identity/pq.pem".into(), e.to_string()))?,
+                    false => pem,
+                };
+                self.write("identity/pq.pem", stored.as_bytes(), true)?
+            }
             None => match std::fs::remove_file(self.p("identity/pq.pem")) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(StateError::Io("identity/pq.pem".into(), e.to_string()))
@@ -229,7 +236,13 @@ impl Store {
             None => self.read("identity/key.pem")?,
         };
         if !key.contains(outsy_trust::hybrid::SEED_PEM_LABEL) {
-            if let Ok(seed) = self.read("identity/pq.pem") {
+            if let Ok(mut seed) = self.read("identity/pq.pem") {
+                if outsy_trust::tpm::is_sealed(&seed) {
+                    let plain = outsy_trust::tpm::unseal(&seed)
+                        .map_err(|e| StateError::Io("identity/pq.pem".into(), e.to_string()))?;
+                    seed = String::from_utf8(plain)
+                        .map_err(|e| StateError::Io("identity/pq.pem".into(), e.to_string()))?;
+                }
                 key = format!("{}\n{}", key.trim_end(), seed);
             }
         }
@@ -238,6 +251,18 @@ impl Store {
             self.read("identity/chain.pem")?,
             self.read("identity/node_id")?.trim().to_string(),
         ))
+    }
+
+    /// The certificate chain alone, without opening any key.
+    pub fn chain(&self) -> Result<String, StateError> {
+        self.read("identity/chain.pem")
+    }
+
+    /// Whether the device key lives in a TPM.
+    pub fn key_in_tpm(&self) -> bool {
+        credential_key()
+            .or_else(|| self.read("identity/key.pem").ok())
+            .is_some_and(|k| outsy_trust::tpm::is_tpm_key(&k))
     }
 
     pub fn node_id(&self) -> Result<String, StateError> {

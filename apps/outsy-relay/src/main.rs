@@ -506,7 +506,8 @@ async fn main() {
         serde_json::from_str(&rd(&a.trust)).unwrap_or_else(|e| die(format!("trust: {e}")));
     let mut served = rd(&a.cert);
     let (cert, key) = (a.cert.clone(), a.key.clone());
-    let id = Identity::from_pem(&served, &rd(&a.key)).unwrap_or_else(|e| die(e.to_string()));
+    let key_pem = outsy_trust::tpm::read_secret(&a.key).unwrap_or_else(|e| die(e.to_string()));
+    let id = Identity::from_pem(&served, &key_pem).unwrap_or_else(|e| die(e.to_string()));
     let root = bundle.root_der().unwrap_or_else(|e| die(e.to_string()));
     let listen = a.listen;
     let relay = Arc::new(Relay {

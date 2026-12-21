@@ -53,11 +53,22 @@ jobs:
       - name: Lab tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping dnsutils faketime
+          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping dnsutils faketime swtpm
           rustup toolchain install
       - run: cargo build --workspace --locked
       - run: cargo build --locked -p outsy-sdk --example member
       - run: cargo build --locked -p outsy-helper --features fault-injection --target-dir target/fault
+      - name: TPM keys against two software TPMs
+        run: |
+          d=$(mktemp -d)
+          for t in A B; do
+            mkdir "$d/$t"
+            swtpm socket --tpm2 --tpmstate dir="$d/$t" --server type=unixio,path="$d/$t/sock" \
+              --ctrl type=unixio,path="$d/$t/ctrl" --flags not-need-init,startup-clear --daemon --pid file="$d/$t/pid"
+          done
+          OUTSY_TEST_TPM="unix:$d/A/sock" OUTSY_TEST_TPM_OTHER="unix:$d/B/sock" \
+            cargo test --locked -p outsy-transport --test tpm_key -- --test-threads=1
+          kill "$(cat "$d/A/pid")" "$(cat "$d/B/pid")"
       - name: Real daemons in isolated networks
         run: sudo env "PATH=$PATH" "HOME=$HOME" TARGET="$PWD/target/debug" FAULT_TARGET="$PWD/target/fault" labs/acceptance.sh --skip-cargo
       - name: Lab logs

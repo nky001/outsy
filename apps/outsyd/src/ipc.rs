@@ -302,11 +302,15 @@ async fn status(sh: &Arc<Shared>) -> Status {
         kx_hybrid_handshakes: kx.hybrid_completed,
         kx_other_handshakes: kx.other_completed,
         auth_profile: {
-            let mine = match sh.store.identity() {
-                Ok((_, chain, _)) if outsy_trust::hybrid::chain_is_hybrid(&chain) => {
-                    HYBRID_AUTH_PROFILE
-                }
-                _ => AUTH_PROFILE,
+            let hybrid = sh
+                .store
+                .chain()
+                .is_ok_and(|c| outsy_trust::hybrid::chain_is_hybrid(&c));
+            let mine = match (sh.store.key_in_tpm(), hybrid) {
+                (true, true) => TPM_HYBRID_AUTH_PROFILE,
+                (true, false) => TPM_AUTH_PROFILE,
+                (false, true) => HYBRID_AUTH_PROFILE,
+                (false, false) => AUTH_PROFILE,
             };
             if sh.pq_required.load(std::sync::atomic::Ordering::Relaxed) {
                 format!("{mine}; peers must be hybrid")

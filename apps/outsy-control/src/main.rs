@@ -149,11 +149,14 @@ async fn main() {
     };
     let bundle: TrustBundle = serde_json::from_str(&rd(&a.state.join("trust.json")))
         .unwrap_or_else(|e| die(format!("trust.json: {e}")));
-    let issuer: IssuerCredential = serde_json::from_str(&rd(&a.state.join("issuer.json")))
+    // Secret files may be sealed to this machine's TPM (`outsy tpm seal`).
+    let secret =
+        |p: &PathBuf| outsy_trust::tpm::read_secret(p).unwrap_or_else(|e| die(e.to_string()));
+    let issuer: IssuerCredential = serde_json::from_str(&secret(&a.state.join("issuer.json")))
         .unwrap_or_else(|e| die(format!("issuer.json: {e}")));
     let operator = a.operator.as_ref().map(|p| {
-        let op: OperatorCredential =
-            serde_json::from_str(&rd(p)).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        let op: OperatorCredential = serde_json::from_str(&secret(p))
+            .unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
         let cert = op
             .cert
             .verify(&bundle)
@@ -168,7 +171,7 @@ async fn main() {
         operator,
     ));
     let mut served = rd(&a.cert);
-    let id = Identity::from_pem(&served, &rd(&a.key))
+    let id = Identity::from_pem(&served, &secret(&a.key))
         .unwrap_or_else(|e| die(e.to_string()))
         .with_pq_trust(co.pq_trust());
     let root = bundle.root_der().unwrap_or_else(|e| die(e.to_string()));

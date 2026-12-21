@@ -10,7 +10,8 @@
 //! ```
 //!
 //! `RENEW_BEFORE_DAYS` and `CHECK_SECS` override the renewal defaults;
-//! `RELAY` and `RELAY_TCP` name an `outsy-relay`.
+//! `RELAY` and `RELAY_TCP` name an `outsy-relay`; `TPM` makes `join` keep the
+//! device key in that TPM.
 
 use outsy_sdk::{Event, Member, MemberConfig, Node, RelayAt};
 use std::time::Duration;
@@ -94,7 +95,11 @@ async fn main() -> Fallible {
         ["join", dir] => {
             let mut token = String::new();
             std::io::stdin().read_line(&mut token)?;
-            println!("joined as {}", Member::join(dir.as_ref(), &token).await?);
+            let id = match std::env::var("TPM") {
+                Ok(device) => Member::join_tpm(dir.as_ref(), &token, &device).await?,
+                Err(_) => Member::join(dir.as_ref(), &token).await?,
+            };
+            println!("joined as {id}");
         }
         ["listen", dir, addr] => {
             let mut cfg = config();

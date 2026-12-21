@@ -13,6 +13,7 @@ pub mod hybrid;
 mod operator;
 mod pq;
 mod token;
+pub mod tpm;
 pub use operator::{
     Delegated, OperatorCert, OperatorCredential, Scope, SignedOperator, OPERATOR_DOMAIN,
 };
@@ -37,6 +38,8 @@ pub enum TrustError {
     Policy(String),
     #[error("encoding: {0}")]
     Encoding(String),
+    #[error("{0}")]
+    Tpm(String),
 }
 
 type Result<T> = std::result::Result<T, TrustError>;
@@ -442,7 +445,13 @@ pub struct IssuerCredential {
 /// A device's private identity. The key never leaves the device; enrollment
 /// sends only a CSR.
 pub struct DeviceKey {
-    key: KeyPair,
+    key: KeyKind,
+}
+
+enum KeyKind {
+    Software(Box<KeyPair>),
+    /// Private part inside a TPM; see [`tpm`].
+    Tpm(std::sync::Arc<tpm::TpmKey>),
 }
 
 pub fn node_id_from_spki(spki_der: &[u8]) -> String {
@@ -453,32 +462,69 @@ pub fn node_id_from_spki(spki_der: &[u8]) -> String {
 impl DeviceKey {
     pub fn generate() -> Result<Self> {
         Ok(Self {
-            key: KeyPair::generate().map_err(cert_err)?,
+            key: KeyKind::Software(Box::new(KeyPair::generate().map_err(cert_err)?)),
+        })
+    }
+    /// A key made inside the TPM at `device` (e.g. `/dev/tpmrm0`), which it
+    /// never leaves.
+    pub fn generate_tpm(device: &str) -> Result<Self> {
+        Ok(Self {
+            key: KeyKind::Tpm(std::sync::Arc::new(tpm::TpmKey::generate(device)?)),
         })
     }
     /// Reads the classical key; an ML-DSA seed block beside it is skipped.
     pub fn from_pem(pem: &str) -> Result<Self> {
         let (classical, _) = hybrid::split_key_pem(pem)?;
+        if tpm::is_tpm_key(&classical) {
+            return Ok(Self {
+                key: KeyKind::Tpm(std::sync::Arc::new(tpm::TpmKey::from_pem(&classical)?)),
+            });
+        }
         Ok(Self {
-            key: KeyPair::from_pem(&classical).map_err(cert_err)?,
+            key: KeyKind::Software(Box::new(KeyPair::from_pem(&classical).map_err(cert_err)?)),
         })
     }
     pub fn to_pem(&self) -> String {
-        self.key.serialize_pem()
+        match &self.key {
+            KeyKind::Software(k) => k.serialize_pem(),
+            KeyKind::Tpm(k) => k.to_pem(),
+        }
     }
+    /// The PKCS#8 encoding of a software key; empty for a TPM key, whose
+    /// private part cannot be read.
     pub fn pkcs8_der(&self) -> Vec<u8> {
-        self.key.serialize_der()
+        match &self.key {
+            KeyKind::Software(k) => k.serialize_der(),
+            KeyKind::Tpm(_) => vec![],
+        }
+    }
+    /// The TPM holding this key, if one does.
+    pub fn tpm(&self) -> Option<std::sync::Arc<tpm::TpmKey>> {
+        match &self.key {
+            KeyKind::Software(_) => None,
+            KeyKind::Tpm(k) => Some(k.clone()),
+        }
+    }
+    fn spki(&self) -> Vec<u8> {
+        match &self.key {
+            KeyKind::Software(k) => k.subject_public_key_info(),
+            KeyKind::Tpm(k) => rcgen::PublicKeyData::subject_public_key_info(k.as_ref()),
+        }
     }
     /// Node ids are derived from the public key, so an id cannot be claimed
     /// without the key.
     pub fn node_id(&self) -> String {
-        node_id_from_spki(&self.key.subject_public_key_info())
+        node_id_from_spki(&self.spki())
     }
     pub fn csr_pem(&self) -> Result<String> {
         let id = self.node_id();
         let mut p = CertificateParams::new(vec![node_san(&id)]).map_err(cert_err)?;
         p.distinguished_name = dn(&id);
-        let csr = p.serialize_request(&self.key).map_err(cert_err)?;
+        let csr = match &self.key {
+            KeyKind::Software(k) => p.serialize_request(k.as_ref()),
+            KeyKind::Tpm(k) => p.serialize_request(k.as_ref()),
+        }
+        .map_err(cert_err)?;
         csr.pem().map_err(cert_err)
     }
 }
