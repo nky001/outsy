@@ -14,6 +14,12 @@ key=${2:-$HOME/outsy.key}
 repo=${OUTSY_REPO:-nky001/outsy}
 here=$(cd "$(dirname "$0")" && pwd)
 ms=${MINISIGN:-minisign}
+# winget installs minisign without putting it on PATH.
+if ! command -v "$ms" >/dev/null && [ -n "${LOCALAPPDATA:-}" ]; then
+  for f in "$LOCALAPPDATA"/Microsoft/WinGet/Packages/jedisct1.minisign_*/minisign-win64/x86_64/minisign.exe; do
+    [ -x "$f" ] && ms=$f
+  done
+fi
 command -v "$ms" >/dev/null || { echo "minisign not found (set MINISIGN=path/to/minisign)" >&2; exit 1; }
 command -v gh >/dev/null || { echo "gh not found" >&2; exit 1; }
 [ -f "$key" ] || { echo "no secret key at $key" >&2; exit 1; }
