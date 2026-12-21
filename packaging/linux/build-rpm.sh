@@ -74,6 +74,7 @@ if [ \$1 -eq 0 ]; then rm -f /etc/outsy/helper.env; fi
 /usr/share/man/man8/outsy*.8*
 /usr/share/licenses/outsy
 SPEC
-rpmbuild -bb --quiet --target "$ARCH" --define "_topdir $W/rpm" --define "_rpmdir $W/out" "$W/outsy.spec" >&2
+rpmbuild -bb --quiet --target "$ARCH" --define "_topdir $W/rpm" --define "_rpmdir $W/out" --define "_buildhost reproducible" \
+  --define "use_source_date_epoch_as_buildtime 1" --define "clamp_mtime_to_source_date_epoch 1" "$W/outsy.spec" >&2
 cp "$W/out/$ARCH/"*.rpm "$OUT/"
 echo "$OUT/outsy-$VERSION-1.$ARCH.rpm"

@@ -48,7 +48,8 @@ impl PolicyAuthorizer {
     /// Replace the policy. Older generations, other tenants and bad signatures
     /// are rejected and the previous policy stays in force.
     pub fn update(&self, signed: &SignedPolicy, now: u64) -> Result<u64, Reject> {
-        let have = self.generation();
+        let current = self.snapshot();
+        let have = (current.root_generation, current.policy.generation);
         let next = Compiled::accept(signed, &self.inner.bundle, Some(have), now)?;
         let generation = next.policy.generation;
         *self

@@ -145,9 +145,11 @@ fn accept_rejects_stale_expired_and_other_tenants() {
     let mut p = two_site_policy(&t.tenant);
     p.generation = 5;
     let sp = t.sign_policy(&p).unwrap();
-    assert!(Compiled::accept(&sp, &b, Some(5), 1_100).is_ok());
+    assert!(Compiled::accept(&sp, &b, Some((0, 5)), 1_100).is_ok());
     assert_eq!(
-        Compiled::accept(&sp, &b, Some(6), 1_100).unwrap_err().code,
+        Compiled::accept(&sp, &b, Some((5, 6)), 1_100)
+            .unwrap_err()
+            .code,
         Code::Stale
     );
     assert_eq!(
@@ -193,8 +195,9 @@ fn ambiguous_invite_claims_are_void() {
     let two = inv.prove("t-1", "n-b");
     let c = Compiled::from_policy(p.clone(), &[one, two], 1_100);
     assert!(!c.is_member("n-a") && !c.is_member("n-b"));
-    // expired invite grants nothing
-    let c = Compiled::from_policy(p, &[inv.prove("t-1", "n-a")], 9_000);
+    // a claim past its grace period grants nothing
+    let late = 5_000 + outsy_model::CLAIM_GRACE_SECS;
+    let c = Compiled::from_policy(p, &[inv.prove("t-1", "n-a")], late);
     assert!(!c.is_member("n-a"));
 }
 
@@ -379,5 +382,163 @@ mod operator {
         let c = compile(&p);
         assert!(!c.is_member("n-c"));
         assert!(c.is_member("n-new"));
+    }
+}
+
+mod delegation {
+    use super::*;
+    use outsy_model::{Invite, CLAIM_GRACE_SECS};
+    use outsy_trust::{InviteSecret, Scope, SignedPolicy, TrustError};
+
+    fn invite(sec: &InviteSecret, expires_at: u64) -> Invite {
+        Invite {
+            id: sec.id.clone(),
+            public_key: sec.public_key(),
+            role: outsy_model::Role::Roaming,
+            site: None,
+            name: "tablet".into(),
+            groups: vec!["operators".into()],
+            expires_at,
+            overlay_v4: "198.18.0.77".parse().unwrap(),
+            overlay_v6: "fd5a:1111:2222::77".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_redeemed_invite_outlives_its_expiry_for_the_grace_period_only() {
+        let sec = InviteSecret::generate();
+        let mut p = two_site_policy("t-1");
+        p.invites.push(invite(&sec, 1_300));
+        let mut claim = sec.prove("t-1", "n-tablet");
+        claim.redeemed_at = Some(1_060);
+        let claims = [claim.clone()];
+        let member = |now| Compiled::from_policy(p.clone(), &claims, now).is_member("n-tablet");
+        assert!(member(1_100));
+        assert!(member(1_300 + 3_600), "an hour after the invite expired");
+        assert!(member(1_060 + CLAIM_GRACE_SECS - 1));
+        assert!(!member(1_060 + CLAIM_GRACE_SECS));
+        // A coordinator cannot stretch it by claiming a later redemption.
+        claim.redeemed_at = Some(u64::MAX);
+        let late = 1_300 + MAX_SKEW_SECS + CLAIM_GRACE_SECS;
+        assert!(!Compiled::from_policy(p.clone(), &[claim], late).is_member("n-tablet"));
+    }
+
+    #[test]
+    fn adopting_a_claim_lists_the_member_and_retires_the_invite() {
+        let sec = InviteSecret::generate();
+        let mut p = two_site_policy("t-1");
+        p.invites.push(invite(&sec, 1_300));
+        let mut claim = sec.prove("t-1", "n-tablet");
+        claim.redeemed_at = Some(1_060);
+        let added = adopt_claims(&mut p, &[claim], 1_100);
+        assert_eq!(added, vec!["n-tablet".to_string()]);
+        assert!(p.invites.is_empty());
+        let n = p.nodes.iter().find(|n| n.id == "n-tablet").unwrap();
+        assert_eq!(n.invited.as_ref().unwrap().at, 1_060);
+        assert_eq!(validate(&p, 1_100), vec![]);
+    }
+
+    fn refused(r: Result<SignedPolicy, TrustError>, why: &str) {
+        let e = r.expect_err(why).to_string();
+        assert!(e.contains(why), "{e}");
+    }
+
+    #[test]
+    fn an_operator_changes_only_what_the_root_gave_it() {
+        let t = TenantSecrets::generate().unwrap();
+        let b = t.bundle();
+        let mut root = two_site_policy(&t.tenant);
+        root.generation = 5;
+        let base = t.sign_policy(&root).unwrap();
+        let (_, op) = t
+            .issue_operator(vec![Scope::Members, Scope::Lease], 1_000, u64::MAX)
+            .unwrap();
+        let next = |f: &dyn Fn(&mut Policy)| {
+            let mut p = root.clone();
+            p.generation = 6;
+            f(&mut p);
+            op.sign_policy(&b, &base, &p)
+        };
+
+        let renewed = next(&|p| {
+            p.expires_at += 500;
+            p.revoked_nodes.push("n-laptop".into());
+            p.nodes.retain(|n| n.id != "n-laptop");
+        })
+        .unwrap();
+        let c = Compiled::accept(&renewed, &b, Some((5, 5)), 1_100).unwrap();
+        assert_eq!((c.root_generation, c.policy.generation), (5, 6));
+
+        refused(
+            next(&|p| p.overlay_v4 = "10.0.0.0/16".parse().unwrap()),
+            "address ranges",
+        );
+        refused(next(&|p| p.grants.clear()), "grants");
+        refused(next(&|p| p.sites.clear()), "sites");
+        refused(
+            next(&|p| p.nodes.retain(|n| n.role != outsy_model::Role::Gateway)),
+            "gateways",
+        );
+        refused(next(&|p| p.control = vec!["evil:1".into()]), "addresses");
+        refused(
+            next(&|p| p.revoked_operators.push("o-x".into())),
+            "operators",
+        );
+        refused(next(&|p| p.generation = 5), "generation");
+
+        // A newer root policy wins, whatever number the operator reached.
+        let mut high = root.clone();
+        high.generation = 900;
+        let high = op.sign_policy(&b, &base, &high).unwrap();
+        let c = Compiled::accept(&high, &b, Some((5, 6)), 1_100).unwrap();
+        let mut newer_root = root.clone();
+        newer_root.generation = 7;
+        let newer_root = t.sign_policy(&newer_root).unwrap();
+        let held = Some((c.root_generation, c.policy.generation));
+        assert!(Compiled::accept(&newer_root, &b, held, 1_100).is_ok());
+    }
+
+    #[test]
+    fn a_revoked_operator_is_refused_everywhere() {
+        let t = TenantSecrets::generate().unwrap();
+        let b = t.bundle();
+        let (cert, op) = t
+            .issue_operator(vec![Scope::Members], 1_000, u64::MAX)
+            .unwrap();
+        let mut root = two_site_policy(&t.tenant);
+        root.generation = 5;
+        let before = t.sign_policy(&root).unwrap();
+        let mut change = root.clone();
+        change.generation = 6;
+        let old = op.sign_policy(&b, &before, &change).unwrap();
+
+        root.generation = 7;
+        root.revoked_operators.push(cert.id.clone());
+        let revocation = t.sign_policy(&root).unwrap();
+        let c = Compiled::accept(&revocation, &b, Some((5, 6)), 1_100).unwrap();
+        let held = Some((c.root_generation, c.policy.generation));
+
+        // Its next policy, built on the revocation, is refused outright...
+        let mut next = root.clone();
+        next.generation = 8;
+        refused(op.sign_policy(&b, &revocation, &next), "was revoked");
+        // ...and one built on the older root no longer counts.
+        assert_eq!(
+            Compiled::accept(&old, &b, held, 1_100).unwrap_err().code,
+            Code::Stale
+        );
+    }
+
+    #[test]
+    fn an_operator_cannot_outlive_its_certificate() {
+        let t = TenantSecrets::generate().unwrap();
+        let b = t.bundle();
+        let (_, op) = t.issue_operator(vec![Scope::Lease], 1_000, 2_000).unwrap();
+        let root = two_site_policy(&t.tenant);
+        let base = t.sign_policy(&root).unwrap();
+        let mut p = root.clone();
+        p.generation += 1;
+        p.expires_at = 2_001;
+        refused(op.sign_policy(&b, &base, &p), "expires before");
     }
 }

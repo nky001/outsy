@@ -35,8 +35,8 @@ cargo install outsy       # from source, Rust 1.89 or newer
 Machines that stay connected need the services too, so use a system package from the [latest release](https://github.com/nky001/outsy/releases/latest):
 
 ```sh
-sudo apt install ./outsy_0.2.0_amd64.deb          # Debian, Ubuntu
-sudo dnf install ./outsy-0.2.0-1.x86_64.rpm       # Fedora, RHEL
+sudo apt install ./outsy_0.3.0_amd64.deb          # Debian, Ubuntu
+sudo dnf install ./outsy-0.3.0-1.x86_64.rpm       # Fedora, RHEL
 ```
 
 <details>
@@ -98,6 +98,55 @@ Every command accepts `--json`, and exit codes are stable.
 </details>
 
 <details>
+<summary><b>Adding devices while the signing key stays offline</b></summary>
+
+Delegate a few powers to the coordinator once, and keep `tenant.json` off the server:
+
+```sh
+outsy operator issue --scope members,lease --valid-for 365d --out operator.json
+outsy-control ... --operator operator.json --admin-socket /run/outsy/control.sock
+```
+
+On the server, `outsy server invite --name tablet` and `outsy server revoke tablet` now work, the lease renews itself, and every node hears within seconds. Without `members` or `grants` in its scopes the operator key cannot touch them, and it can never change address ranges, sites, services or other operators. `outsy operator revoke <id>` withdraws it.
+
+Before you sign with the root key again, run `outsy policy pull --from <coordinator state>/current.json` so devices that joined meanwhile stay in your draft. The coordinator refuses a policy that would silently drop them.
+
+One-step joining: `outsy invite create --name kiosk --token --control server.example:7444` prints a token, and `outsy join` on the new device reads it from a prompt or stdin.
+
+Moving the coordinator: `outsy control set-addresses new.example:7444 old.example:7444`, then sign and publish. Nodes follow the signed list.
+</details>
+
+<details>
+<summary><b>Applications: finding each other through NAT</b></summary>
+
+An application built on `outsy-sdk` opens its state directory and connects by name:
+
+```rust
+let member = Node::open(state_dir).await?;          // or Member::open with a MemberConfig
+member.serve("echo", |request| async move { /* request.peer, request.incoming */ });
+let stream = member.stream("desk", "echo").await?;  // connects as needed
+```
+
+`connect` tries the peer's own addresses, then both NATs at once with the coordinator introducing them, then `outsy-relay`, then TCP through the relay when UDP is dropped. `route` says which one worked, `session.connection().rtt()` how far away it is, and `member.metrics()` returns Prometheus text. Name the relay in `MemberConfig::relay`, and start it with `--tcp 0.0.0.0:443` for the TCP path. `labs/nat.sh` runs each case between two NATs.
+</details>
+
+<details>
+<summary><b>Running two coordinators</b></summary>
+
+Start two `outsy-control` processes with the same `--state` directory and certificate, and list both addresses (`outsy control set-addresses`, or `--control` twice on a join token). An invite is redeemed once between them, each follows what the other writes, and members move to the one that is left. The directory has to be a shared filesystem with working file locks; nothing replicates it for you.
+</details>
+
+<details>
+<summary><b>Hybrid signatures and sealed keys</b></summary>
+
+`outsy network init --hybrid` adds an ML-DSA-65 key beside Ed25519: policies and operator certificates then need both signatures, and a node that has seen the second key never goes back to one. An existing network moves over with `outsy network add-pq`, then sign and publish; leave the coordinator's `trust.json` as it is, and it takes the new key from that policy.
+
+The device key can be sealed to the machine with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
+
+Release files carry a Sigstore attestation: `gh attestation verify outsy_0.3.0_amd64.deb --repo nky001/outsy`.
+</details>
+
+<details>
 <summary><b>How fast is it?</b></summary>
 
 Four TCP streams for six seconds between isolated networks on one laptop. This compares the two tunnels; it does not predict your hardware.
@@ -111,8 +160,16 @@ Four TCP streams for six seconds between isolated networks on one laptop. This c
 
 ## Know before you rely on it
 
+- A redeemed invite makes a device a member for 7 days. It stays one after that only once a policy lists it: the coordinator does so itself with an operator key, or you run `outsy policy pull` and sign.
+- Upgrade every node before using operator keys, coordinator address lists or `outsy policy pull`. Older versions refuse policies that carry them.
+- A join token holds the invite secret and the root it trusts. Send it the way you would send a password.
+- Automatic path choice is for applications on `outsy-sdk`. The tunnel daemon `outsyd` still dials configured addresses or a relay you set. A session stays on the path it started on, and a NAT that changes ports for every destination always needs the relay.
+- `outsy-relay --tcp` accepts any TCP connection and passes it to the member it names. Members still authenticate each other end to end.
+- Two coordinators share one directory. Metrics endpoints have no authentication, so keep them on loopback. The request limits were tested against a flood from one address, not a distributed one.
+- A device key sealed with `systemd-creds` is decrypted into memory; it is not used inside the TPM, and enrolling writes it to disk before you seal it.
 - Nodes run on Linux. On Windows you get the command line, or a node inside WSL2. There are no macOS or phone apps.
-- Device certificates and signatures still use classical algorithms. Only key agreement is post-quantum.
+- Hybrid signatures cover policies and operator certificates. Device certificates and TLS authentication are still classical; key agreement is post-quantum.
+- There is no apt repository yet, and the Rust API may change before 1.0.
 - There has been no independent security audit. Report problems as described in [SECURITY.md](SECURITY.md).
 
 ## Develop

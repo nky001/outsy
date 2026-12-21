@@ -17,8 +17,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 libc = "0.2.191"
 serde_json = "1.0.157"
 ipnet = "2.12.3"
-outsy-platform = { version = "0.2.0", path = "../../crates/platform" }
-outsy-policy = { version = "0.2.0", path = "../../crates/policy" }
+outsy-platform = { version = "0.3.0", path = "../../crates/platform" }
+outsy-policy = { version = "0.3.0", path = "../../crates/policy" }
 
 [features]
 fault-injection = ["outsy-platform/fault-injection"]

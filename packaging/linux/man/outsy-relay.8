@@ -8,7 +8,8 @@ Forwards packets between members of one tenant. Traffic is encrypted end to end
 between the nodes, so the relay cannot read or change it. Point \fB\-\-policy\fR at
 the coordinator's \fIcurrent.json\fR, which includes devices enrolled by invite.
 .PP
-Listens on UDP port 7445 and opens one further UDP port per allocation.
+Listens on UDP port 7445 and opens one further UDP port per allocation. With
+\fB\-\-tcp\fR \fIaddress\fR it also accepts TCP, for callers whose network drops UDP.
 .SH SEE ALSO
 .BR outsy (1),
 .BR outsy\-control (8)

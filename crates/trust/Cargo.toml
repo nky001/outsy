@@ -24,5 +24,5 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 x509-parser = "0.18.1"
-outsy-model = { version = "0.2.0", path = "../model" }
+outsy-model = { version = "0.3.0", path = "../model" }
 time = "0.3.55"

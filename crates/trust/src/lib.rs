@@ -9,6 +9,14 @@
 //! 3. **Tunnel key agreement**: TLS 1.3 X25519MLKEM768 in `outsy-transport`.
 //!    Nothing here touches it.
 
+mod operator;
+mod pq;
+mod token;
+pub use operator::{
+    Delegated, OperatorCert, OperatorCredential, Scope, SignedOperator, OPERATOR_DOMAIN,
+};
+pub use token::{JoinToken, TOKEN_PREFIX};
+
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use outsy_model::{Invite, Policy, POLICY_VERSION};
 use rcgen::{
@@ -63,6 +71,9 @@ pub struct TrustBundle {
     pub root_ca_pem: String,
     /// Hex Ed25519 verifying key for policy signatures.
     pub policy_signer: String,
+    /// Hex ML-DSA-65 verifying key, on networks that sign with both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signer: Option<String>,
 }
 
 impl TrustBundle {
@@ -77,6 +88,10 @@ impl TrustBundle {
         h.update(self.root_ca_pem.trim().as_bytes());
         h.update([0]);
         h.update(self.policy_signer.as_bytes());
+        if let Some(pq) = &self.pq_signer {
+            h.update([0]);
+            h.update(pq.as_bytes());
+        }
         let d = hex::encode(h.finalize());
         // 128 bits, grouped for reading aloud.
         d.as_bytes()[..32]
@@ -114,6 +129,13 @@ pub fn cert_days_left(pem: &str) -> Result<i64> {
     let (_, c) = x509_parser::parse_x509_certificate(&der).map_err(cert_err)?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     Ok((c.validity().not_after.timestamp() - now).div_euclid(86_400))
+}
+
+/// When the first certificate in a PEM bundle expires, in unix seconds.
+pub fn cert_not_after(pem: &str) -> Result<u64> {
+    let der = pem_to_der(pem)?;
+    let (_, c) = x509_parser::parse_x509_certificate(&der).map_err(cert_err)?;
+    Ok(u64::try_from(c.validity().not_after.timestamp()).unwrap_or(0))
 }
 
 /// All certificates in a PEM bundle, in order.
@@ -232,6 +254,8 @@ pub struct TenantSecrets {
     pub root_ca_pem: String,
     pub root_key_pem: String,
     pub policy_seed: [u8; 32],
+    /// The ML-DSA-65 key of a hybrid network.
+    pub pq_seed: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -240,9 +264,16 @@ struct SecretsFile {
     root_ca_pem: String,
     root_key_pem: String,
     policy_seed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_seed: Option<String>,
 }
 
 impl TenantSecrets {
+    /// Sign with ML-DSA-65 as well from now on.
+    pub fn add_pq(&mut self) {
+        self.pq_seed = Some(random_bytes::<32>());
+    }
+
     pub fn generate() -> Result<Self> {
         let key = KeyPair::generate().map_err(cert_err)?;
         let mut p = CertificateParams::new(Vec::<String>::new()).map_err(cert_err)?;
@@ -257,6 +288,7 @@ impl TenantSecrets {
             root_ca_pem: cert.pem(),
             root_key_pem: key.serialize_pem(),
             policy_seed: random_bytes::<32>(),
+            pq_seed: None,
         })
     }
 
@@ -265,6 +297,7 @@ impl TenantSecrets {
             tenant: self.tenant.clone(),
             root_ca_pem: self.root_ca_pem.clone(),
             policy_signer: hex::encode(self.policy_key().verifying_key().to_bytes()),
+            pq_signer: self.pq_seed.and_then(|s| pq::public_key(&s).ok()),
         }
     }
 
@@ -278,6 +311,7 @@ impl TenantSecrets {
             root_ca_pem: self.root_ca_pem.clone(),
             root_key_pem: self.root_key_pem.clone(),
             policy_seed: hex::encode(self.policy_seed),
+            pq_seed: self.pq_seed.map(hex::encode),
         })
         .unwrap_or_default()
     }
@@ -286,7 +320,17 @@ impl TenantSecrets {
         let f: SecretsFile =
             serde_json::from_str(s).map_err(|e| TrustError::Encoding(e.to_string()))?;
         let seed = hex::decode(&f.policy_seed).map_err(|e| TrustError::Encoding(e.to_string()))?;
+        let pq_seed = f
+            .pq_seed
+            .map(|s| {
+                hex::decode(s)
+                    .map_err(|e| TrustError::Encoding(e.to_string()))?
+                    .try_into()
+                    .map_err(|_| TrustError::Encoding("ML-DSA seed length".into()))
+            })
+            .transpose()?;
         Ok(Self {
+            pq_seed,
             tenant: f.tenant,
             root_ca_pem: f.root_ca_pem,
             root_key_pem: f.root_key_pem,
@@ -317,7 +361,41 @@ impl TenantSecrets {
     }
 
     pub fn sign_policy(&self, policy: &Policy) -> Result<SignedPolicy> {
-        sign_policy(&self.policy_key(), policy)
+        let mut policy = policy.clone();
+        policy.pq_signer = self.bundle().pq_signer;
+        let mut signed = sign_policy(&self.policy_key(), &policy)?;
+        if let Some(seed) = &self.pq_seed {
+            let payload =
+                hex::decode(&signed.payload).map_err(|e| TrustError::Encoding(e.to_string()))?;
+            signed.pq_signature = Some(pq::sign(seed, POLICY_DOMAIN, &payload)?);
+        }
+        Ok(signed)
+    }
+
+    /// Delegate `scopes` to a fresh online key until `expires_at`.
+    pub fn issue_operator(
+        &self,
+        scopes: Vec<Scope>,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> Result<(OperatorCert, OperatorCredential)> {
+        let seed = random_bytes::<32>();
+        let pq_seed = self.pq_seed.map(|_| random_bytes::<32>());
+        let cert = OperatorCert {
+            pq_public_key: pq_seed.map(|s| pq::public_key(&s)).transpose()?,
+            tenant: self.tenant.clone(),
+            id: format!("o-{}", random_hex(5)),
+            public_key: hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()),
+            scopes,
+            issued_at,
+            expires_at,
+        };
+        let credential = OperatorCredential {
+            cert: SignedOperator::sign(&self.policy_key(), self.pq_seed.as_ref(), &cert)?,
+            seed: hex::encode(seed),
+            pq_seed: pq_seed.map(hex::encode),
+        };
+        Ok((cert, credential))
     }
 }
 
@@ -479,6 +557,12 @@ pub struct SignedPolicy {
     /// Membership proofs the coordinator collected (see `MembershipProof`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memberships: Vec<MembershipProof>,
+    /// Present when an operator, not the root, signed this policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated: Option<Box<Delegated>>,
+    /// The second signature of a hybrid network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
 }
 
 pub const POLICY_TYPE: &str = "outsy.policy.v1";
@@ -493,6 +577,8 @@ pub fn sign_policy(key: &SigningKey, policy: &Policy) -> Result<SignedPolicy> {
         payload: hex::encode(payload),
         signature: hex::encode(sig.to_bytes()),
         memberships: vec![],
+        delegated: None,
+        pq_signature: None,
     })
 }
 
@@ -500,6 +586,78 @@ impl SignedPolicy {
     /// Verify the signature and tenant and parse. Expiry, generation and
     /// structure are checked by `outsy-policy`, which owns those rules.
     pub fn verify(&self, bundle: &TrustBundle) -> Result<Policy> {
+        let Some(d) = &self.delegated else {
+            return self.verify_root(bundle);
+        };
+        // One level only: an operator cannot build on another operator.
+        if d.base.delegated.is_some() {
+            return Err(TrustError::Policy(
+                "an operator policy must start from a root-signed one".into(),
+            ));
+        }
+        let base = d.base.verify_root(bundle)?;
+        // The base may be what introduces the second key.
+        let mut bundle = bundle.clone();
+        bundle.pq_signer = bundle.pq_signer.or_else(|| base.pq_signer.clone());
+        let bundle = &bundle;
+        let op = d.operator.verify(bundle)?;
+        let key: [u8; 32] = hex::decode(&op.public_key)
+            .map_err(|e| TrustError::Encoding(e.to_string()))?
+            .try_into()
+            .map_err(|_| TrustError::Encoding("operator key length".into()))?;
+        let key =
+            VerifyingKey::from_bytes(&key).map_err(|e| TrustError::Signature(e.to_string()))?;
+        let p = self.verify_with(bundle, &key)?;
+        if bundle.pq_signer.is_some() {
+            let pq_key = op.pq_public_key.as_deref().ok_or_else(|| {
+                TrustError::Policy("this operator cannot sign for a hybrid network".into())
+            })?;
+            pq::verify(
+                pq_key,
+                POLICY_DOMAIN,
+                &self.payload_bytes()?,
+                self.pq_signature.as_deref(),
+            )?;
+        }
+        operator::check_scopes(&op, &base, &p)?;
+        Ok(p)
+    }
+
+    /// Generation of the root-signed policy this one is, or starts from. It
+    /// orders before the generation, so an operator can never outrun the root.
+    pub fn root_generation(&self, bundle: &TrustBundle) -> Result<u64> {
+        let p = self.verify(bundle)?;
+        match &self.delegated {
+            Some(d) => Ok(d.base.verify(bundle)?.generation),
+            None => Ok(p.generation),
+        }
+    }
+
+    fn payload_bytes(&self) -> Result<Vec<u8>> {
+        hex::decode(&self.payload).map_err(|e| TrustError::Encoding(e.to_string()))
+    }
+
+    /// Both root signatures, where the network has two keys. A policy that
+    /// introduces the second key must itself be signed with it.
+    fn verify_root(&self, bundle: &TrustBundle) -> Result<Policy> {
+        let p = self.verify_with(bundle, &bundle.policy_key()?)?;
+        if let (Some(pinned), Some(named)) = (&bundle.pq_signer, &p.pq_signer) {
+            if pinned != named {
+                return Err(TrustError::Policy("the ML-DSA key does not match".into()));
+            }
+        }
+        if let Some(key) = bundle.pq_signer.as_deref().or(p.pq_signer.as_deref()) {
+            pq::verify(
+                key,
+                POLICY_DOMAIN,
+                &self.payload_bytes()?,
+                self.pq_signature.as_deref(),
+            )?;
+        }
+        Ok(p)
+    }
+
+    fn verify_with(&self, bundle: &TrustBundle, key: &VerifyingKey) -> Result<Policy> {
         if self.payload_type != POLICY_TYPE {
             return Err(TrustError::Policy(format!(
                 "unknown payload type {}",
@@ -508,14 +666,7 @@ impl SignedPolicy {
         }
         let payload =
             hex::decode(&self.payload).map_err(|e| TrustError::Encoding(e.to_string()))?;
-        let sig = hex::decode(&self.signature).map_err(|e| TrustError::Encoding(e.to_string()))?;
-        let sig = Signature::from_slice(&sig).map_err(|e| TrustError::Signature(e.to_string()))?;
-        let mut msg = POLICY_DOMAIN.to_vec();
-        msg.extend_from_slice(&payload);
-        bundle
-            .policy_key()?
-            .verify(&msg, &sig)
-            .map_err(|e| TrustError::Signature(e.to_string()))?;
+        operator::check_signature(key, POLICY_DOMAIN, &payload, &self.signature)?;
         let p: Policy =
             serde_json::from_slice(&payload).map_err(|e| TrustError::Encoding(e.to_string()))?;
         if p.version != POLICY_VERSION {
@@ -585,6 +736,7 @@ impl InviteSecret {
             invite: self.id.clone(),
             node_id: node_id.to_string(),
             signature: hex::encode(sig.to_bytes()),
+            redeemed_at: None,
         }
     }
 }
@@ -602,6 +754,10 @@ pub struct MembershipProof {
     pub invite: String,
     pub node_id: String,
     pub signature: String,
+    /// When the coordinator accepted the redemption. Not covered by the
+    /// signature, so verifiers never let it exceed the invite's own expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed_at: Option<u64>,
 }
 
 impl MembershipProof {
@@ -648,6 +804,9 @@ mod tests {
             services: vec![],
             retired_aliases: vec![],
             revoked_nodes: vec![],
+            revoked_operators: vec![],
+            control: vec![],
+            pq_signer: None,
         }
     }
 
@@ -677,8 +836,44 @@ mod tests {
             payload: hex::encode(payload),
             signature: hex::encode(sig.to_bytes()),
             memberships: vec![],
+            delegated: None,
+            pq_signature: None,
         };
         assert!(sp.verify(&t.bundle()).is_err());
+    }
+
+    #[test]
+    fn a_hybrid_network_needs_both_signatures() {
+        let mut t = TenantSecrets::generate().unwrap();
+        let classical = t.bundle();
+        t.add_pq();
+        let hybrid = t.bundle();
+        assert_ne!(classical.fingerprint(), hybrid.fingerprint());
+        let sp = t.sign_policy(&tiny_policy(&t.tenant)).unwrap();
+        assert!(sp.verify(&hybrid).is_ok());
+        // A node that has only the classical key is moved on by the policy.
+        assert!(sp.verify(&classical).is_ok());
+
+        // Ed25519 right, ML-DSA wrong or missing: refused.
+        let mut wrong = sp.clone();
+        let sig = wrong.pq_signature.take().unwrap();
+        assert!(wrong.verify(&hybrid).is_err());
+        assert!(wrong.verify(&classical).is_err());
+        let flip = if sig.starts_with('0') { "1" } else { "0" };
+        wrong.pq_signature = Some(format!("{flip}{}", &sig[1..]));
+        assert!(wrong.verify(&hybrid).is_err());
+
+        // A classical-only signature no longer counts once the key is pinned.
+        let old = sign_policy(&t.policy_key(), &tiny_policy(&t.tenant)).unwrap();
+        assert!(old.verify(&hybrid).is_err());
+
+        let (_, op) = t.issue_operator(vec![Scope::Lease], 0, u64::MAX).unwrap();
+        let mut next = sp.verify(&hybrid).unwrap();
+        next.generation += 1;
+        let by_operator = op.sign_policy(&hybrid, &sp, &next).unwrap();
+        let mut stripped = by_operator.clone();
+        stripped.pq_signature = None;
+        assert!(stripped.verify(&hybrid).is_err());
     }
 
     #[test]

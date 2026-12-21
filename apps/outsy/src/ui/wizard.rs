@@ -140,7 +140,7 @@ fn create_network(th: &Theme, ct: &ColorfulTheme, a: &Admin) -> R<()> {
         "Private DNS suffix for site-qualified names",
         Some("outsy.internal"),
     )?;
-    admin::network_init(a, &suffix, "198.18.0.0/16", "198.19.0.0/16", None);
+    admin::network_init(a, &suffix, "198.18.0.0/16", "198.19.0.0/16", None, false);
     Ok(())
 }
 

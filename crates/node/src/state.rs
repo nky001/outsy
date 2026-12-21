@@ -47,6 +47,9 @@ impl Paths {
 pub struct PolicyState {
     /// Highest generation ever accepted.
     pub generation: u64,
+    /// Highest root-signed generation seen; orders before `generation`.
+    #[serde(default)]
+    pub root_generation: u64,
     pub tenant: String,
     pub accepted_wall: u64,
     /// Highest wall-clock reading ever persisted; a lower reading later means
@@ -76,11 +79,41 @@ pub enum StateError {
     Bad(String, String),
 }
 
+/// Says how far this machine's clock is from the coordinator's, when that is
+/// more than verifiers tolerate.
+pub fn clock_note(server_now: u64) -> Option<String> {
+    let here = wall_secs();
+    let off = here.abs_diff(server_now);
+    if server_now == 0 || off <= MAX_SKEW_SECS {
+        return None;
+    }
+    let amount = match off {
+        0..=5_399 => format!("{} minutes", off / 60),
+        5_400..=172_799 => format!("{} hours", (off + 1_800) / 3_600),
+        _ => format!("{} days", off / 86_400),
+    };
+    let side = if here < server_now {
+        "behind"
+    } else {
+        "ahead of"
+    };
+    Some(format!(
+        "this clock is {amount} {side} the server; fix the clock"
+    ))
+}
+
 pub struct Store {
     pub root: PathBuf,
     /// Serializes read-modify-write of policy state: a peer pull and an
     /// operator install can race, and the loser must see the winner's state.
     gate: std::sync::Mutex<()>,
+}
+
+/// The device key passed by systemd (`LoadCredential=outsy-device-key:...`),
+/// which `systemd-creds` can seal to the machine's TPM.
+fn credential_key() -> Option<String> {
+    let dir = std::env::var_os("CREDENTIALS_DIRECTORY")?;
+    std::fs::read_to_string(Path::new(&dir).join("outsy-device-key")).ok()
 }
 
 pub fn write_atomic(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
@@ -160,14 +193,20 @@ impl Store {
         chain_pem: &str,
         node_id: &str,
     ) -> Result<(), StateError> {
-        self.write("identity/key.pem", key_pem.as_bytes(), true)?;
+        // A key handed over by the service manager stays off the disk.
+        if credential_key().is_none_or(|k| k.trim() != key_pem.trim()) {
+            self.write("identity/key.pem", key_pem.as_bytes(), true)?;
+        }
         self.write("identity/chain.pem", chain_pem.as_bytes(), false)?;
         self.write("identity/node_id", node_id.as_bytes(), false)
     }
 
     pub fn identity(&self) -> Result<(String, String, String), StateError> {
         Ok((
-            self.read("identity/key.pem")?,
+            match credential_key() {
+                Some(key) => key,
+                None => self.read("identity/key.pem")?,
+            },
             self.read("identity/chain.pem")?,
             self.read("identity/node_id")?.trim().to_string(),
         ))
@@ -235,10 +274,16 @@ impl Store {
         let st = self.policy_state();
         let now = wall_secs();
         self.check_clock(&st, now)?;
-        let c = Compiled::accept(signed, &bundle, Some(st.generation), now)?;
+        let c = Compiled::accept(
+            signed,
+            &bundle,
+            Some((st.root_generation, st.generation)),
+            now,
+        )?;
         let gen = c.policy.generation;
+        let newer = (c.root_generation, gen) > (st.root_generation, st.generation);
         // A restored disk must see strictly newer authority before it forwards.
-        if st.needs_fresh && gen <= st.generation && st.generation > 0 {
+        if st.needs_fresh && !newer && st.generation > 0 {
             return Err(Reject { code: Code::Stale, reason: "state was restored from backup; waiting for a newer signed policy from the operator".into() }.into());
         }
         self.write(
@@ -248,16 +293,19 @@ impl Store {
                 .as_bytes(),
             false,
         )?;
+        // The first policy naming a second key pins it for good.
+        if bundle.pq_signer.is_none() && c.policy.pq_signer.is_some() {
+            let mut hybrid = bundle.clone();
+            hybrid.pq_signer = c.policy.pq_signer.clone();
+            self.save_trust(&hybrid)?;
+        }
         let new = PolicyState {
-            generation: gen.max(st.generation),
+            generation: gen,
+            root_generation: c.root_generation,
             tenant: c.policy.tenant.clone(),
             accepted_wall: now,
             last_wall_seen: now.max(st.last_wall_seen),
-            needs_fresh: if gen > st.generation {
-                false
-            } else {
-                st.needs_fresh
-            },
+            needs_fresh: if newer { false } else { st.needs_fresh },
         };
         self.save_policy_state(&new)?;
         Ok(c)
@@ -310,7 +358,7 @@ impl Store {
         // Do not re-apply the "highest generation" rule here: this *is* the
         // highest generation we have.
         let c = Compiled::accept(&signed, &bundle, None, now)?;
-        if c.policy.generation < st.generation {
+        if (c.root_generation, c.policy.generation) < (st.root_generation, st.generation) {
             return Err(Reject {
                 code: Code::Stale,
                 reason: "cached policy is older than recorded state".into(),
@@ -324,5 +372,20 @@ impl Store {
         self.read("policy/current.json")
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_clock_names_the_difference() {
+        let now = wall_secs();
+        let behind = clock_note(now + 7_200).unwrap_or_default();
+        assert!(behind.contains("2 hours behind"), "{behind}");
+        let ahead = clock_note(now - 7_200).unwrap_or_default();
+        assert!(ahead.contains("2 hours ahead of"), "{ahead}");
+        assert!(clock_note(now).is_none());
     }
 }

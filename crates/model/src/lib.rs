@@ -193,7 +193,22 @@ pub struct Node {
     /// Extra source prefixes the node may present without NAT (routed mode).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_prefixes: Vec<IpNet>,
+    /// Set for a member that joined with an invite: which one, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited: Option<Invited>,
 }
+
+/// Where a member came from. Informational; it grants nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invited {
+    pub invite: String,
+    pub at: UnixSecs,
+}
+
+/// How long a redeemed invite keeps its device a member while nobody has yet
+/// signed a policy that lists it. Counted from redemption.
+pub const CLAIM_GRACE_SECS: u64 = 7 * 24 * 3600;
 
 /// A discovery record the operator configured (or a connector reported and the
 /// admin pinned). Live observations are not part of signed policy.
@@ -278,6 +293,18 @@ pub struct Policy {
     pub retired_aliases: Vec<Ipv4Net>,
     #[serde(default)]
     pub revoked_nodes: Vec<String>,
+    /// Operator ids the root key has withdrawn. Only a root signature can
+    /// change this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_operators: Vec<String>,
+    /// Hex ML-DSA-65 public key. Once a node has accepted a policy naming it,
+    /// every later root signature must verify with it as well as Ed25519.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signer: Option<String>,
+    /// Where the coordinator can be reached, `host:port`, tried in order.
+    /// Signed, so a node can safely move to a new address it reads here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control: Vec<String>,
 }
 
 impl Policy {

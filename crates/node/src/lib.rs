@@ -1,6 +1,7 @@
 //! Node-local configuration, persistent state and the CLI<->daemon protocol.
 //! Shared by `outsy` (viewer/operator) and `outsyd` (daemon).
 
+pub mod adminproto;
 pub mod config;
 pub mod ctlproto;
 pub mod ipc;

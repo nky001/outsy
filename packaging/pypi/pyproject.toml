@@ -5,7 +5,7 @@
 
 [project]
 name = "outsy"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reach one device on another network, not the whole network. Self-hosted, with access that expires by itself"
 requires-python = ">=3.8"
 license = { text = "MIT OR Apache-2.0" }

@@ -51,21 +51,9 @@ fn env_days(name: &str, default: i64) -> i64 {
 
 /// Ask the coordinator for a new certificate for the same key and store it.
 async fn renew(sh: &Shared, key_pem: &str) -> Result<(), String> {
-    let Some(cfg) = sh.cfg.control.as_ref() else {
-        return Err("no coordinator configured".into());
-    };
-    let cc = sh
-        .clients
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .control
-        .clone();
-    let Some(cc) = cc else {
-        return Err("no coordinator configured".into());
-    };
     let key = outsy_trust::DeviceKey::from_pem(key_pem).map_err(|e| e.to_string())?;
     let csr_pem = key.csr_pem().map_err(|e| e.to_string())?;
-    let conn = svc::connect(sh, &cc, cfg.addr, &cfg.server_name).await?;
+    let conn = svc::connect_coordinator(sh).await?;
     let r: Result<CtlResp, _> = ctl::call(&conn, &CtlReq::Renew { csr_pem }).await;
     conn.close(0u32.into(), b"done");
     match r.map_err(|e| e.to_string())? {

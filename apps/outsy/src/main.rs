@@ -4,6 +4,7 @@
 mod admin;
 mod client;
 mod connectors;
+mod members;
 mod remote;
 mod scaffold;
 mod ui;
@@ -82,6 +83,28 @@ enum Cmd {
     },
     /// Remove a node from the tenant (then sign and deliver the policy).
     Revoke { node: String },
+    /// Join a network with a join token, read from a prompt or stdin.
+    Join {
+        /// Name to write into a new node.toml.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Online keys that act for the root within limits.
+    #[command(subcommand)]
+    Operator(OperatorCmd),
+    /// Who is a member.
+    #[command(subcommand)]
+    Member(MemberCmd),
+    /// Settings about the coordinator carried in policy.
+    #[command(subcommand)]
+    Control(ControlCmd),
+    /// Administer a running coordinator through its local socket.
+    Server {
+        #[arg(long, default_value = "/run/outsy/control.sock")]
+        socket: PathBuf,
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
     /// Validate, sign and install policy.
     #[command(subcommand)]
     Policy(PolicyCmd),
@@ -171,7 +194,12 @@ enum NetworkCmd {
         alias_pool: String,
         #[arg(long)]
         overlay_v6: Option<String>,
+        /// Sign policies with ML-DSA-65 as well as Ed25519.
+        #[arg(long)]
+        hybrid: bool,
     },
+    /// Add an ML-DSA-65 signing key to an existing network.
+    AddPq,
 }
 
 #[derive(Subcommand)]
@@ -186,10 +214,80 @@ enum InviteCmd {
         site: Option<String>,
         #[arg(long = "group")]
         groups: Vec<String>,
-        #[arg(long, default_value = "24h")]
+        /// How long the invite can be used. A device that redeems it stays a member.
+        #[arg(long, default_value = "1h")]
         valid_for: String,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Print a join token for `outsy join` instead of the bare secret.
+        #[arg(long)]
+        token: bool,
+        /// Coordinator address to put in the token, host:port (repeatable).
+        #[arg(long = "control", requires = "token")]
+        control: Vec<String>,
+        #[arg(long, default_value = "control.outsy.internal")]
+        server_name: String,
+        /// Application data to carry in the token, key=value (repeatable).
+        #[arg(long = "app", requires = "token")]
+        app: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OperatorCmd {
+    /// Delegate part of the root key's authority to an online key.
+    Issue {
+        /// members, gateways, grants, lease, control (comma separated or repeated).
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<String>,
+        #[arg(long, default_value = "365d")]
+        valid_for: String,
+        #[arg(long, default_value = "operator.json")]
+        out: PathBuf,
+    },
+    /// Withdraw an operator (then sign and publish the policy).
+    Revoke { id: String },
+}
+
+#[derive(Subcommand)]
+enum MemberCmd {
+    /// Members, where they came from and when they joined.
+    List {
+        /// The coordinator's current.json, to include what happened there.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Or ask a running coordinator.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControlCmd {
+    /// List where the coordinator can be reached; nodes follow the signed list.
+    SetAddresses { addresses: Vec<String> },
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    Status,
+    /// Redeemed invites.
+    Claims {
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+    },
+    /// Invite a roaming device (needs the coordinator's operator key).
+    Invite {
+        #[arg(long)]
+        name: String,
+        #[arg(long = "group")]
+        groups: Vec<String>,
+        #[arg(long, default_value = "1h")]
+        valid_for: String,
+    },
+    /// Remove a member for good (needs the coordinator's operator key).
+    Revoke {
+        node: String,
     },
 }
 
@@ -341,6 +439,13 @@ enum PolicyCmd {
         #[arg(long)]
         bundle: Option<PathBuf>,
     },
+    /// Bring devices and changes from the coordinator into the draft.
+    Pull {
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Show who would gain or lose access if the draft were signed.
     Diff {
         /// Compare with this generation instead of the last signed one.
@@ -427,13 +532,16 @@ fn main() {
             overlay,
             alias_pool,
             overlay_v6,
+            hybrid,
         }) => admin::network_init(
             &a,
             &dns_suffix,
             &overlay,
             &alias_pool,
             overlay_v6.as_deref(),
+            hybrid,
         ),
+        Cmd::Network(NetworkCmd::AddPq) => admin::network_add_pq(&a),
         Cmd::Network(NetworkCmd::Encrypt) => admin::network_encrypt(&a),
         Cmd::Network(NetworkCmd::Fingerprint) => println!("{}", a.secrets().bundle().fingerprint()),
         Cmd::Network(NetworkCmd::ExportControl { out }) => admin::control_export(&a, &out),
@@ -447,8 +555,23 @@ fn main() {
             groups,
             valid_for,
             out,
+            token,
+            control,
+            server_name,
+            app,
         }) => {
             let role = parse_role(&role);
+            let token = token.then(|| admin::TokenOpts {
+                control,
+                server_name,
+                app: app
+                    .iter()
+                    .map(|kv| match kv.split_once('=') {
+                        Some((k, v)) => (k.to_string(), v.to_string()),
+                        None => fail(Code::Invalid, &format!("--app '{kv}': use key=value")),
+                    })
+                    .collect(),
+            });
             admin::invite_create(
                 &a,
                 &name,
@@ -457,6 +580,7 @@ fn main() {
                 groups,
                 &valid_for,
                 out.as_deref(),
+                token,
             )
         }
         Cmd::Policy(PolicyCmd::Publish {
@@ -503,60 +627,43 @@ fn main() {
             } else {
                 eprintln!("note: no --fingerprint given; the bundle is trusted as delivered (fingerprint {})", b.fingerprint());
             }
-            let store = Store::new(&paths.state);
-            if store.identity().is_ok() {
-                fail(
-                    Code::Invalid,
-                    "this node already has an identity; refusing to replace it",
-                );
-            }
-            let key = outsy_trust::DeviceKey::generate()
-                .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
-            let node_id = key.node_id();
-            let csr_pem = key
-                .csr_pem()
-                .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
-            let proof = inv.prove(&b.tenant, &node_id);
-            let req = outsy_node::ctlproto::CtlReq::Enroll {
-                invite: inv.id.clone(),
-                csr_pem,
-                proof,
+            members::enroll(&paths, &b, control, &server_name, inv);
+        }
+        Cmd::Join { name } => members::join(&paths, name.as_deref()),
+        Cmd::Operator(OperatorCmd::Issue {
+            scopes,
+            valid_for,
+            out,
+        }) => members::operator_issue(&a, &scopes, &valid_for, &out),
+        Cmd::Operator(OperatorCmd::Revoke { id }) => members::operator_revoke(&a, &id),
+        Cmd::Member(MemberCmd::List { from, socket }) => {
+            members::list(&a, from.as_deref(), socket.as_deref(), json)
+        }
+        Cmd::Control(ControlCmd::SetAddresses { addresses }) => {
+            members::set_addresses(&a, &addresses)
+        }
+        Cmd::Server { socket, cmd } => {
+            use outsy_node::adminproto::AdminReq;
+            let req = match cmd {
+                ServerCmd::Status => AdminReq::Status,
+                ServerCmd::Claims { since } => AdminReq::Claims { since },
+                ServerCmd::Invite {
+                    name,
+                    groups,
+                    valid_for,
+                } => AdminReq::Invite {
+                    name,
+                    role: Role::Roaming,
+                    groups,
+                    site: None,
+                    valid_secs: admin::parse_duration(&valid_for),
+                },
+                ServerCmd::Revoke { node } => AdminReq::Revoke { node },
             };
-            match remote::call(&b, control, &server_name, &req) {
-                outsy_node::ctlproto::CtlResp::Enrolled { chain_pem, signed } => {
-                    let leaf = outsy_trust::pem_to_der(&chain_pem)
-                        .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
-                    if outsy_trust::node_id_from_cert(&leaf).ok().as_deref()
-                        != Some(node_id.as_str())
-                    {
-                        fail(
-                            Code::IdentityMismatch,
-                            "the coordinator returned a certificate for a different key",
-                        );
-                    }
-                    if signed.verify(&b).is_err() {
-                        fail(Code::AuthFailed, "the coordinator returned a policy that does not verify against the trust bundle");
-                    }
-                    store
-                        .save_trust(&b)
-                        .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
-                    store
-                        .save_identity(&key.to_pem(), &chain_pem, &node_id)
-                        .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
-                    match store.accept_policy(&signed) {
-                        Ok(c) => println!(
-                            "enrolled as {node_id} in tenant {}; policy generation {} installed",
-                            b.tenant, c.policy.generation
-                        ),
-                        Err(e) => fail(
-                            Code::Stale,
-                            &format!("enrolled as {node_id} but the policy was refused: {e}"),
-                        ),
-                    }
-                }
-                outsy_node::ctlproto::CtlResp::Err { code, message } => fail(code, &message),
-                _ => fail(Code::Invalid, "unexpected coordinator response"),
-            }
+            members::server(&socket, req, json)
+        }
+        Cmd::Policy(PolicyCmd::Pull { from, socket }) => {
+            members::pull(&a, from.as_deref(), socket.as_deref())
         }
         Cmd::Site(SiteCmd::Create { name, endpoints }) => admin::site_create(&a, &name, &endpoints),
         Cmd::Site(SiteCmd::Export {

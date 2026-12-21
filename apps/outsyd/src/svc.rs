@@ -6,6 +6,7 @@ use crate::peers;
 use crate::shared::Shared;
 use outsy_model::Code;
 use outsy_node::ctlproto::{CtlReq, CtlResp, RelayReq, RelayResp};
+use outsy_node::state::clock_note;
 use outsy_transport::{ctl, quinn};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -29,7 +30,22 @@ pub async fn connect(
     }
 }
 
-async fn refresh(sh: &Arc<Shared>) -> Result<(), String> {
+/// Where to look for the coordinator: the addresses the signed policy lists, in
+/// order and resolved afresh, then the one in `node.toml`.
+async fn coordinator_addrs(sh: &Shared) -> Vec<SocketAddr> {
+    let mut out = vec![];
+    for host in &sh.policy().policy.control {
+        if let Ok(found) = tokio::net::lookup_host(host.as_str()).await {
+            out.extend(found);
+        }
+    }
+    out.extend(sh.cfg.control.as_ref().map(|c| c.addr));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|a| seen.insert(*a));
+    out
+}
+
+pub async fn connect_coordinator(sh: &Shared) -> Result<quinn::Connection, String> {
     let cc = sh
         .clients
         .read()
@@ -37,41 +53,93 @@ async fn refresh(sh: &Arc<Shared>) -> Result<(), String> {
         .control
         .clone();
     let (Some(cc), Some(cfg)) = (cc, sh.cfg.control.as_ref()) else {
-        return Ok(());
+        return Err("no coordinator configured".into());
     };
-    let conn = connect(sh, &cc, cfg.addr, &cfg.server_name).await?;
-    let have_generation = sh.policy().policy.generation;
-    let have_memberships = sh
+    let mut last = "no coordinator address".to_string();
+    for addr in coordinator_addrs(sh).await {
+        match connect(sh, &cc, addr, &cfg.server_name).await {
+            Ok(c) => return Ok(c),
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+fn held(sh: &Shared) -> (u64, u64, usize) {
+    let c = sh.policy();
+    let memberships = sh
         .signed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| s.memberships.len())
         .unwrap_or(0);
-    let r: Result<CtlResp, _> = ctl::call(
-        &conn,
-        &CtlReq::Policy {
-            have_generation,
-            have_memberships,
-        },
-    )
-    .await;
-    conn.close(0u32.into(), b"done");
-    match r.map_err(|e| e.to_string())? {
-        CtlResp::Policy { signed: Some(s) } => match sh.install_policy(s) {
+    (c.root_generation, c.policy.generation, memberships)
+}
+
+/// Take in one answer from the coordinator.
+async fn apply(sh: &Arc<Shared>, r: CtlResp) -> Result<(), String> {
+    match r {
+        CtlResp::Policy {
+            signed: Some(s),
+            now,
+        } => match sh.install_policy(s) {
             Ok(g) => {
                 tracing::info!(generation = g, "policy from coordinator");
                 peers::announce(sh).await;
                 Ok(())
             }
-            Err(e) => Err(format!("coordinator policy rejected: {e}")),
+            Err(e) => Err(match clock_note(now) {
+                Some(n) => format!("coordinator policy rejected: {e} ({n})"),
+                None => format!("coordinator policy rejected: {e}"),
+            }),
         },
-        CtlResp::Policy { signed: None } => Ok(()),
+        CtlResp::Policy { signed: None, now } => clock_note(now).map_or(Ok(()), Err),
+        // Calls between applications; the tunnel daemon has its own dialing.
+        CtlResp::Punch { .. } => Ok(()),
         CtlResp::Err { code, message } => Err(format!("{code}: {message}")),
         _ => Err("unexpected coordinator response".into()),
     }
 }
 
+async fn refresh(sh: &Arc<Shared>) -> Result<(), String> {
+    let conn = connect_coordinator(sh).await?;
+    let (root, have_generation, have_memberships) = held(sh);
+    let r: Result<CtlResp, _> = ctl::call(
+        &conn,
+        &CtlReq::Policy {
+            have_generation,
+            have_memberships,
+            have_root: Some(root),
+        },
+    )
+    .await;
+    conn.close(0u32.into(), b"done");
+    apply(sh, r.map_err(|e| e.to_string())?).await
+}
+
+/// Hold one stream open and install every policy as the coordinator sends it.
+async fn follow(sh: &Arc<Shared>) -> Result<(), String> {
+    let conn = connect_coordinator(sh).await?;
+    let (have_root, have_generation, have_memberships) = held(sh);
+    let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let req = CtlReq::Watch {
+        have_root,
+        have_generation,
+        have_memberships,
+        candidates: vec![],
+    };
+    ctl::write_msg(&mut tx, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = tx.finish();
+    loop {
+        let r: CtlResp = ctl::read_msg(&mut rx).await.map_err(|e| e.to_string())?;
+        apply(sh, r).await?;
+    }
+}
+
+/// Pushed updates, with a timer behind them for a coordinator that cannot push.
 pub async fn control_loop(sh: Arc<Shared>) {
     let secs = sh
         .cfg
@@ -79,6 +147,21 @@ pub async fn control_loop(sh: Arc<Shared>) {
         .as_ref()
         .map(|c| c.refresh_secs.max(1))
         .unwrap_or(60);
+    let watcher = sh.clone();
+    tokio::spawn(async move {
+        let mut wait = Duration::from_millis(500);
+        loop {
+            let started = std::time::Instant::now();
+            if let Err(e) = follow(&watcher).await {
+                tracing::debug!("policy stream ended: {e}");
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                wait = Duration::from_millis(500);
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(5));
+        }
+    });
     loop {
         match refresh(&sh).await {
             Ok(()) => *sh.control_state.lock().unwrap_or_else(|e| e.into_inner()) = String::new(),

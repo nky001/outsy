@@ -57,12 +57,19 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
+      # A Sigstore signature tying each file to this workflow and commit:
+      # `gh attestation verify <file> --repo nky001/outsy`.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

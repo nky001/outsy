@@ -21,9 +21,17 @@ pub const CLOSE_EXPIRED: u32 = 4;
 #[serde(tag = "req", rename_all = "snake_case")]
 pub enum PeerReq {
     /// Send me your policy if it is newer than `have`.
-    Policy { have: u64 },
+    Policy {
+        have: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have_root: Option<u64>,
+    },
     /// "I have a newer policy": prompts the receiver to pull.
-    Hint { generation: u64 },
+    Hint {
+        generation: u64,
+        #[serde(default)]
+        root: u64,
+    },
     /// Bounded reachability probe of a service in the receiver's site.
     Probe { service: String },
 }
@@ -196,15 +204,19 @@ async fn handle_req(
         };
     }
     match req {
-        PeerReq::Policy { have } => {
+        PeerReq::Policy { have, have_root } => {
             let signed = sh.signed.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let ours = sh.policy().policy.generation;
+            let c = sh.policy();
+            let ours = (c.root_generation, c.policy.generation);
+            let theirs = (have_root.unwrap_or(c.root_generation), have);
             PeerResp::Policy {
-                signed: if ours > have { signed } else { None },
+                signed: if ours > theirs { signed } else { None },
             }
         }
-        PeerReq::Hint { generation } => {
-            if generation > sh.policy().policy.generation {
+        PeerReq::Hint { generation, root } => {
+            let c = sh.policy();
+            let root = if root == 0 { c.root_generation } else { root };
+            if (root, generation) > (c.root_generation, c.policy.generation) {
                 tokio::spawn(pull_policy(sh.clone(), conn.clone()));
             }
             PeerResp::Ack
@@ -267,8 +279,12 @@ async fn handle_req(
 }
 
 pub async fn pull_policy(sh: Arc<Shared>, conn: quinn::Connection) {
-    let have = sh.policy().policy.generation;
-    let r: Result<PeerResp, _> = ctl::call(&conn, &PeerReq::Policy { have }).await;
+    let c = sh.policy();
+    let ask = PeerReq::Policy {
+        have: c.policy.generation,
+        have_root: Some(c.root_generation),
+    };
+    let r: Result<PeerResp, _> = ctl::call(&conn, &ask).await;
     if let Ok(PeerResp::Policy { signed: Some(sp) }) = r {
         match sh.install_policy(sp) {
             Ok(g) => {
@@ -282,7 +298,8 @@ pub async fn pull_policy(sh: Arc<Shared>, conn: quinn::Connection) {
 
 /// Tell every connected peer that a newer policy is available.
 pub async fn announce(sh: &Arc<Shared>) {
-    let gen = sh.policy().policy.generation;
+    let current = sh.policy();
+    let (generation, root) = (current.policy.generation, current.root_generation);
     let conns: Vec<Arc<PeerConn>> = sh
         .conns
         .read()
@@ -293,7 +310,7 @@ pub async fn announce(sh: &Arc<Shared>) {
     for pc in conns {
         let c = pc.conn.clone();
         tokio::spawn(async move {
-            let _: Result<PeerResp, _> = ctl::call(&c, &PeerReq::Hint { generation: gen }).await;
+            let _: Result<PeerResp, _> = ctl::call(&c, &PeerReq::Hint { generation, root }).await;
         });
     }
 }

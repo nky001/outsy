@@ -7,7 +7,7 @@ use outsy_model::*;
 use outsy_node::ipc::JSON_SCHEMA;
 use outsy_node::state::write_atomic;
 use outsy_policy::{allocate_alias, impact, validate, wall_secs, Compiled};
-use outsy_trust::{IssuerCredential, SignedPolicy, TenantSecrets};
+use outsy_trust::{IssuerCredential, JoinToken, SignedPolicy, TenantSecrets};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -62,6 +62,14 @@ impl Admin {
             }
         }
     }
+    /// Never sign a generation at or below one already seen elsewhere.
+    pub fn raise_generation(&self, seen: u64) {
+        let mut p = self.draft();
+        if seen > p.generation {
+            p.generation = seen;
+            self.save_draft(&p);
+        }
+    }
     pub fn draft(&self) -> Policy {
         self.lock();
         let s = std::fs::read_to_string(self.p("draft.json"))
@@ -69,7 +77,7 @@ impl Admin {
         serde_json::from_str(&s)
             .unwrap_or_else(|e| fail(Code::Invalid, &format!("draft.json: {e}")))
     }
-    fn save_draft(&self, p: &Policy) {
+    pub fn save_draft(&self, p: &Policy) {
         let s = serde_json::to_string_pretty(p).unwrap_or_default();
         write_atomic(&self.p("draft.json"), s.as_bytes(), false)
             .unwrap_or_else(|e| fail(Code::Invalid, &format!("write draft: {e}")));
@@ -150,6 +158,35 @@ pub fn network_encrypt(a: &Admin) {
     println!("tenant.json is now encrypted; without the passphrase it cannot be recovered");
 }
 
+/// Give an existing tenant its ML-DSA key. Nodes pin it from the next policy.
+pub fn network_add_pq(a: &Admin) {
+    let mut sec = a.secrets();
+    if sec.pq_seed.is_some() {
+        fail(Code::Invalid, "this network already signs with ML-DSA-65");
+    }
+    sec.add_pq();
+    let sealed =
+        std::fs::read_to_string(a.p("tenant.json")).is_ok_and(|t| outsy_trust::is_sealed(&t));
+    if sealed {
+        write_tenant(a, &sec.to_json(), &passphrase());
+    } else {
+        write_atomic(&a.p("tenant.json"), sec.to_json().as_bytes(), true)
+            .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+    }
+    let b = sec.bundle();
+    write_atomic(
+        &a.p("trust.json"),
+        serde_json::to_string_pretty(&b)
+            .unwrap_or_default()
+            .as_bytes(),
+        false,
+    )
+    .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+    println!("ML-DSA-65 key added; new fingerprint {}", b.fingerprint());
+    println!("sign and publish the policy to move nodes over; issue operator keys again");
+    println!("leave the coordinator's trust.json as it is: it takes the key from that policy");
+}
+
 fn write_tenant(a: &Admin, json: &str, pass: &str) {
     if pass.chars().count() < 8 {
         fail(Code::Invalid, "the passphrase needs at least 8 characters");
@@ -166,6 +203,7 @@ pub fn network_init(
     overlay: &str,
     alias_pool: &str,
     overlay_v6: Option<&str>,
+    hybrid: bool,
 ) {
     if a.p("tenant.json").exists() {
         fail(
@@ -176,7 +214,10 @@ pub fn network_init(
             ),
         );
     }
-    let sec = TenantSecrets::generate().unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+    let mut sec = TenantSecrets::generate().unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+    if hybrid {
+        sec.add_pq();
+    }
     let v6 = overlay_v6.map(|s| s.to_string()).unwrap_or_else(|| {
         let r = outsy_trust::random_bytes::<5>();
         format!(
@@ -208,6 +249,9 @@ pub fn network_init(
         services: vec![],
         retired_aliases: vec![],
         revoked_nodes: vec![],
+        revoked_operators: vec![],
+        control: vec![],
+        pq_signer: None,
     };
     std::fs::create_dir_all(&a.dir).unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
     let chosen = std::env::var("OUTSY_PASSPHRASE").ok().or_else(|| {
@@ -471,6 +515,7 @@ pub fn node_issue(
         overlay_v4: v4,
         overlay_v6: v6,
         source_prefixes: vec![],
+        invited: None,
     });
     a.save_draft(&p);
     let chain = format!("{chain_leaf}{}", iss.cert_pem);
@@ -733,7 +778,7 @@ impl Admin {
         });
         let signed: SignedPolicy = serde_json::from_str(&text)
             .unwrap_or_else(|e| fail(Code::Invalid, &format!("{}: {e}", f.display())));
-        let bundle: outsy_trust::TrustBundle = std::fs::read_to_string(self.p("trust.json"))
+        let mut bundle: outsy_trust::TrustBundle = std::fs::read_to_string(self.p("trust.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| {
@@ -742,6 +787,10 @@ impl Admin {
                     "no readable trust.json in the admin directory",
                 )
             });
+        // Signed before the network had a second key: only the first can vouch.
+        if signed.pq_signature.is_none() {
+            bundle.pq_signer = None;
+        }
         signed.verify(&bundle).unwrap_or_else(|e| {
             fail(
                 Code::AuthFailed,
@@ -1006,6 +1055,14 @@ pub fn parse_duration(s: &str) -> u64 {
     }
 }
 
+/// The first problem with the draft's coordinator addresses, if any.
+pub fn policy_check_control(p: &Policy) -> Option<String> {
+    validate(p, wall_secs())
+        .into_iter()
+        .find(|i| i.path.starts_with("control"))
+        .map(|i| i.to_string())
+}
+
 pub fn policy_check(p: &Policy) -> Vec<String> {
     validate(p, wall_secs())
         .into_iter()
@@ -1087,8 +1144,16 @@ pub fn read_signed(path: &str) -> SignedPolicy {
         .unwrap_or_else(|e| fail(Code::Invalid, &format!("{path}: not a signed policy: {e}")))
 }
 
+/// What turns a bare invite into a join token.
+pub struct TokenOpts {
+    pub control: Vec<String>,
+    pub server_name: String,
+    pub app: Vec<(String, String)>,
+}
+
 /// Create an invite in the draft. The secret is printed once on stdout; only its
 /// public half enters policy.
+#[allow(clippy::too_many_arguments)]
 pub fn invite_create(
     a: &Admin,
     name: &str,
@@ -1097,6 +1162,7 @@ pub fn invite_create(
     groups: Vec<String>,
     valid_for: &str,
     out: Option<&Path>,
+    token: Option<TokenOpts>,
 ) {
     if !valid_label(name) {
         fail(Code::Invalid, &format!("'{name}' is not a valid node name"));
@@ -1120,6 +1186,33 @@ pub fn invite_create(
     }
     let (v4, v6) = next_overlay(&p);
     let sec = outsy_trust::InviteSecret::generate();
+    let expires_at = wall_secs() + parse_duration(valid_for);
+    let secret = match token {
+        None => sec.encode(),
+        Some(t) => {
+            let control = if t.control.is_empty() {
+                p.control.clone()
+            } else {
+                t.control
+            };
+            if control.is_empty() {
+                fail(
+                    Code::Invalid,
+                    "a token needs --control host:port (or `outsy control set-addresses`)",
+                );
+            }
+            JoinToken {
+                trust: crate::remote::load_bundle(&a.p("trust.json")),
+                control,
+                server_name: t.server_name,
+                invite: sec.encode(),
+                expires_at,
+                app: t.app.into_iter().collect(),
+            }
+            .encode()
+            .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()))
+        }
+    };
     p.invites.push(Invite {
         id: sec.id.clone(),
         public_key: sec.public_key(),
@@ -1127,15 +1220,15 @@ pub fn invite_create(
         site: site_id_v,
         name: name.into(),
         groups,
-        expires_at: wall_secs() + parse_duration(valid_for),
+        expires_at,
         overlay_v4: v4,
         overlay_v6: v6,
     });
     a.save_draft(&p);
     match out {
-        Some(f) => write_atomic(f, format!("{}\n", sec.encode()).as_bytes(), true)
+        Some(f) => write_atomic(f, format!("{secret}\n").as_bytes(), true)
             .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string())),
-        None => println!("{}", sec.encode()),
+        None => println!("{secret}"),
     }
     eprintln!("invite {} for {name} (overlay {v4}) valid {valid_for}; sign and publish the policy so the coordinator knows it. The secret above is shown only once.", sec.id);
 }

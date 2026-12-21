@@ -14,6 +14,7 @@ pub mod cc;
 pub mod ctl;
 pub mod kx;
 pub mod lowlat;
+pub mod metrics;
 mod verify;
 
 use outsy_model::{ALPN_CONTROL, ALPN_PEER, ALPN_RELAY};
@@ -409,6 +410,13 @@ pub fn peer_node_id(c: &quinn::Connection) -> Option<String> {
     let id = c.peer_identity()?;
     let certs = id.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     outsy_trust::node_id_from_cert(certs.first()?.as_ref()).ok()
+}
+
+/// The certificate the peer presented, DER.
+pub fn peer_certificate(c: &quinn::Connection) -> Option<Vec<u8>> {
+    let id = c.peer_identity()?;
+    let certs = id.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    certs.first().map(|c| c.as_ref().to_vec())
 }
 
 /// Largest inner IP packet that fits one DATAGRAM right now (after the frame

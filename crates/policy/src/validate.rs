@@ -39,6 +39,18 @@ pub fn validate(p: &Policy, now: u64) -> Vec<Issue> {
         );
     }
     let _ = now;
+    if p.control.len() > 8 {
+        bad("control".into(), "at most 8 coordinator addresses".into());
+    }
+    for (i, a) in p.control.iter().enumerate() {
+        let ok = a.len() <= 255
+            && a.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p != 0)
+            });
+        if !ok {
+            bad(format!("control[{i}]"), format!("'{a}' is not host:port"));
+        }
+    }
     if p.dns_suffix.split('.').any(|l| !valid_label(l)) || p.dns_suffix.is_empty() {
         bad(
             "dns_suffix".into(),

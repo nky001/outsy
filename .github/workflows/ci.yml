@@ -53,7 +53,7 @@ jobs:
       - name: Lab tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping dnsutils
+          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping dnsutils faketime
           rustup toolchain install
       - run: cargo build --workspace --locked
       - run: cargo build --locked -p outsy-helper --features fault-injection --target-dir target/fault

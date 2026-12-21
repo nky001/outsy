@@ -200,6 +200,18 @@ async fn run(paths: Paths) -> Result<(), (i32, String)> {
     tokio::spawn(peers::dial_loop(sh.clone()));
     tokio::spawn(reconcile_loop(sh.clone()));
     tokio::spawn(identity::watch(sh.clone(), chain_pem.clone()));
+    if let Some(addr) = sh.cfg.net.metrics {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let s = sh.clone();
+                tokio::spawn(outsy_transport::metrics::serve(
+                    listener,
+                    Arc::new(move || ipc::metrics(&s)),
+                ));
+            }
+            Err(e) => tracing::warn!("metrics on {addr}: {e}"),
+        }
+    }
     if sh.cfg.control.is_some() {
         tokio::spawn(svc::control_loop(sh.clone()));
     }

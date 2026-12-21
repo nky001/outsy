@@ -1,19 +1,26 @@
 //! outsy-control: the self-hosted coordinator. It holds the online issuer key
 //! (never the root key), redeems invites exactly once, and serves the newest
 //! signed policy. Nodes keep working without it for as long as their policy
-//! lease lasts; it cannot widen what the operator's signed policy allows.
+//! lease lasts.
+//!
+//! Without an operator key it cannot change policy at all. With one (see
+//! `outsy operator issue`) it can do exactly what the root delegated: list
+//! redeemed devices as members, revoke them, and extend the lease.
+
+#[cfg(unix)]
+mod admin;
+mod coord;
+mod limit;
 
 use clap::Parser;
-use outsy_model::Code;
+use coord::Coord;
 use outsy_node::ctlproto::{CtlReq, CtlResp};
-use outsy_node::state::write_atomic;
-use outsy_policy::{wall_secs, Compiled};
 use outsy_transport::{ctl, peer_node_id, quinn, tls_pair, Identity, Tuning};
-use outsy_trust::{IssuerCredential, MembershipProof, SignedPolicy, TrustBundle};
-use std::io::Write;
+use outsy_trust::{IssuerCredential, OperatorCredential, TrustBundle};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -34,260 +41,98 @@ struct Args {
     /// Matching private key PEM.
     #[arg(long)]
     key: PathBuf,
-}
-
-struct Inner {
-    base: Option<SignedPolicy>,
-    claims: Vec<MembershipProof>,
-}
-
-struct Coord {
-    dir: PathBuf,
-    bundle: TrustBundle,
-    issuer: RwLock<IssuerCredential>,
-    inner: Mutex<Inner>,
-    compiled: RwLock<Option<Arc<Compiled>>>,
-}
-
-impl Coord {
-    fn issuer(&self) -> IssuerCredential {
-        self.issuer
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn current(&self) -> Option<SignedPolicy> {
-        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        i.base.clone().map(|mut s| {
-            s.memberships = i.claims.clone();
-            s
-        })
-    }
-
-    /// Rebuild the membership view used to admit refresh connections.
-    fn recompute(&self, i: &Inner) {
-        let c = i
-            .base
-            .as_ref()
-            .and_then(|b| b.verify(&self.bundle).ok())
-            .map(|p| Arc::new(Compiled::from_policy(p, &i.claims, wall_secs())));
-        *self.compiled.write().unwrap_or_else(|e| e.into_inner()) = c;
-        // Snapshot with membership proofs, for a relay (or backup) that reads files.
-        if let Some(b) = &i.base {
-            let mut s = b.clone();
-            s.memberships = i.claims.clone();
-            let text = serde_json::to_string_pretty(&s).unwrap_or_default();
-            if let Err(e) = write_atomic(&self.dir.join("current.json"), text.as_bytes(), false) {
-                tracing::warn!("cannot write current.json: {e}");
-            }
-        }
-    }
-
-    fn is_member(&self, id: &str) -> bool {
-        self.compiled
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|c| c.is_member(id))
-            .unwrap_or(false)
-    }
-
-    fn publish(&self, signed: SignedPolicy) -> CtlResp {
-        let p = match signed.verify(&self.bundle) {
-            Ok(p) => p,
-            Err(e) => return err(Code::AuthFailed, format!("policy rejected: {e}")),
-        };
-        let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = i.base.as_ref().and_then(|b| b.verify(&self.bundle).ok()) {
-            if p.generation < cur.generation {
-                return err(
-                    Code::Stale,
-                    format!(
-                        "generation {} is older than the held {}",
-                        p.generation, cur.generation
-                    ),
-                );
-            }
-        }
-        let mut stored = signed;
-        stored.memberships.clear();
-        let text = serde_json::to_string_pretty(&stored).unwrap_or_default();
-        if let Err(e) = write_atomic(&self.dir.join("policy.signed.json"), text.as_bytes(), false) {
-            return err(Code::Invalid, format!("cannot store policy: {e}"));
-        }
-        let gen = p.generation;
-        i.base = Some(stored);
-        self.recompute(&i);
-        tracing::info!(generation = gen, "policy published");
-        CtlResp::Ok {
-            message: format!("generation {gen} stored"),
-        }
-    }
-
-    fn enroll(&self, invite: &str, csr_pem: &str, proof: MembershipProof) -> CtlResp {
-        let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(base) = i.base.clone() else {
-            return err(Code::NotFound, "no policy published yet");
-        };
-        let Ok(p) = base.verify(&self.bundle) else {
-            return err(Code::AuthFailed, "stored policy does not verify");
-        };
-        let Some(inv) = p.invites.iter().find(|x| x.id == invite) else {
-            return err(Code::NotFound, "unknown invite");
-        };
-        if inv.expires_at <= wall_secs() {
-            return err(
-                Code::PolicyExpired,
-                "invite expired; ask the operator for a new one",
-            );
-        }
-        let issuer = self.issuer();
-        let leaf = match issuer.sign_csr(csr_pem, 90) {
-            Ok(l) => l,
-            Err(e) => return err(Code::Invalid, format!("bad CSR: {e}")),
-        };
-        let node_id =
-            match outsy_trust::pem_to_der(&leaf).and_then(|d| outsy_trust::node_id_from_cert(&d)) {
-                Ok(n) => n,
-                Err(e) => return err(Code::Invalid, e.to_string()),
-            };
-        if proof.node_id != node_id || !proof.verify(&p.tenant, inv) {
-            return err(Code::AuthFailed, "invite proof does not match this device");
-        }
-        if p.revoked_nodes.contains(&node_id) {
-            return err(Code::AuthFailed, "this device was revoked");
-        }
-        // Single use: O_EXCL on the claim file is the atomic decision.
-        let path = self.dir.join("claims").join(format!("{invite}.json"));
-        let _ = std::fs::create_dir_all(self.dir.join("claims"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                let body = serde_json::to_vec(&proof).unwrap_or_default();
-                if f.write_all(&body).and_then(|_| f.sync_all()).is_err() {
-                    let _ = std::fs::remove_file(&path);
-                    return err(Code::Invalid, "cannot record the claim");
-                }
-                i.claims.push(proof);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // The same device may retry (lost response); anyone else is refused.
-                if !i
-                    .claims
-                    .iter()
-                    .any(|c| c.invite == invite && c.node_id == node_id)
-                {
-                    tracing::warn!(invite, "second redemption refused");
-                    return err(
-                        Code::AuthFailed,
-                        "invite already redeemed by another device",
-                    );
-                }
-            }
-            Err(e) => return err(Code::Invalid, format!("claim store: {e}")),
-        }
-        self.recompute(&i);
-        let mut signed = base;
-        signed.memberships = i.claims.clone();
-        tracing::info!(invite, node = %node_id, "invite redeemed");
-        CtlResp::Enrolled {
-            chain_pem: format!("{leaf}{}", issuer.cert_pem),
-            signed,
-        }
-    }
-
-    /// Members renew their own certificate; revoked or unknown nodes cannot.
-    fn renew(&self, who: Option<String>, csr_pem: &str) -> CtlResp {
-        let Some(id) = who else {
-            return err(Code::AuthFailed, "node certificate required");
-        };
-        if !self.is_member(&id) {
-            return err(Code::AuthFailed, "not a member of the current policy");
-        }
-        let issuer = self.issuer();
-        let leaf = match issuer.sign_csr(csr_pem, 90) {
-            Ok(l) => l,
-            Err(e) => return err(Code::Invalid, format!("bad CSR: {e}")),
-        };
-        match outsy_trust::pem_to_der(&leaf).and_then(|d| outsy_trust::node_id_from_cert(&d)) {
-            Ok(n) if n == id => {}
-            _ => return err(Code::AuthFailed, "the request is not for this node's key"),
-        }
-        tracing::info!(node = %id, "certificate renewed");
-        CtlResp::Renewed {
-            chain_pem: format!("{leaf}{}", issuer.cert_pem),
-        }
-    }
-
-    fn policy_for(
-        &self,
-        who: Option<String>,
-        have_generation: u64,
-        have_memberships: usize,
-    ) -> CtlResp {
-        let Some(id) = who else {
-            return err(Code::AuthFailed, "node certificate required");
-        };
-        if !self.is_member(&id) {
-            return err(Code::AuthFailed, "not a member of the current policy");
-        }
-        let Some(cur) = self.current() else {
-            return CtlResp::Policy { signed: None };
-        };
-        let gen = cur.verify(&self.bundle).map(|p| p.generation).unwrap_or(0);
-        let newer = gen > have_generation
-            || (gen == have_generation && cur.memberships.len() != have_memberships);
-        CtlResp::Policy {
-            signed: if newer { Some(cur) } else { None },
-        }
-    }
-}
-
-fn err(code: Code, message: impl Into<String>) -> CtlResp {
-    CtlResp::Err {
-        code,
-        message: message.into(),
-    }
+    /// Operator key (see `outsy operator issue`). Lets the coordinator list
+    /// redeemed devices as members, revoke them and renew the lease.
+    #[arg(long)]
+    operator: Option<PathBuf>,
+    /// Unix socket for local administration, mode 0600.
+    #[arg(long)]
+    admin_socket: Option<PathBuf>,
+    /// Serve Prometheus metrics over plain HTTP here (keep it on loopback).
+    #[arg(long)]
+    metrics: Option<SocketAddr>,
 }
 
 async fn serve_conn(co: Arc<Coord>, conn: quinn::Connection) {
     let who = peer_node_id(&conn);
+    let conn_handle = conn.clone();
     while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
         let co = co.clone();
         let who = who.clone();
+        let from = conn_handle.remote_address();
         tokio::spawn(async move {
             let req: CtlReq = match ctl::read_msg(&mut rx).await {
                 Ok(r) => r,
                 Err(_) => return,
             };
+            if let CtlReq::Watch {
+                have_root,
+                have_generation,
+                have_memberships,
+                candidates,
+            } = req
+            {
+                co.watch(
+                    who,
+                    from,
+                    candidates,
+                    (have_root, have_generation),
+                    have_memberships,
+                    tx,
+                )
+                .await;
+                return;
+            }
             let resp = tokio::task::spawn_blocking(move || match req {
                 CtlReq::Enroll {
                     invite,
                     csr_pem,
                     proof,
-                } => co.enroll(&invite, &csr_pem, proof),
+                } => co.enroll_from(from.ip(), &invite, &csr_pem, proof),
+                CtlReq::Find { peer } => co.find(who, from, &peer),
                 CtlReq::Policy {
                     have_generation,
                     have_memberships,
-                } => co.policy_for(who, have_generation, have_memberships),
+                    have_root,
+                } => co.policy_for(who, have_root, have_generation, have_memberships),
                 CtlReq::Publish { signed } => co.publish(signed),
                 CtlReq::Renew { csr_pem } => co.renew(who, &csr_pem),
+                CtlReq::Watch { .. } => coord::err(outsy_model::Code::Invalid, "not expected here"),
             })
             .await
-            .unwrap_or_else(|e| err(Code::Invalid, e.to_string()));
-            let _ = ctl::write_msg(&mut tx, &resp).await;
+            .unwrap_or_else(|e| coord::err(outsy_model::Code::Invalid, e.to_string()));
+            let _: Result<(), _> = ctl::write_msg::<CtlResp>(&mut tx, &resp).await;
             let _ = tx.finish();
         });
     }
 }
 
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 fn die(msg: String) -> ! {
     eprintln!("outsy-control: {msg}");
     std::process::exit(2);
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+        .max(1)
 }
 
 #[tokio::main]
@@ -305,42 +150,26 @@ async fn main() {
         .unwrap_or_else(|e| die(format!("trust.json: {e}")));
     let issuer: IssuerCredential = serde_json::from_str(&rd(&a.state.join("issuer.json")))
         .unwrap_or_else(|e| die(format!("issuer.json: {e}")));
-    let mut inner = Inner {
-        base: None,
-        claims: vec![],
-    };
-    if let Ok(s) = std::fs::read_to_string(a.state.join("policy.signed.json")) {
-        inner.base = serde_json::from_str(&s).ok();
-    }
-    if let Ok(rd) = std::fs::read_dir(a.state.join("claims")) {
-        for e in rd.flatten() {
-            if let Some(p) = std::fs::read_to_string(e.path())
-                .ok()
-                .and_then(|s| serde_json::from_str::<MembershipProof>(&s).ok())
-            {
-                inner.claims.push(p);
-            }
-        }
-    }
-    let co = Arc::new(Coord {
-        dir: a.state.clone(),
-        bundle: bundle.clone(),
-        issuer: RwLock::new(issuer),
-        inner: Mutex::new(Inner {
-            base: None,
-            claims: vec![],
-        }),
-        compiled: RwLock::new(None),
+    let operator = a.operator.as_ref().map(|p| {
+        let op: OperatorCredential =
+            serde_json::from_str(&rd(p)).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        let cert = op
+            .cert
+            .verify(&bundle)
+            .unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        tracing::info!(operator = %cert.id, scopes = ?cert.scopes, "operator key loaded");
+        (op, cert)
     });
-    {
-        let mut i = co.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *i = inner;
-        co.recompute(&i);
-    }
+    let co = Arc::new(Coord::load(
+        a.state.clone(),
+        bundle.clone(),
+        issuer,
+        operator,
+    ));
     let mut served = rd(&a.cert);
     let id = Identity::from_pem(&served, &rd(&a.key)).unwrap_or_else(|e| die(e.to_string()));
     let root = bundle.root_der().unwrap_or_else(|e| die(e.to_string()));
-    let admit: outsy_transport::Admit = {
+    let admit = |co: &Arc<Coord>| -> outsy_transport::Admit {
         let co = co.clone();
         Arc::new(move |n: &str| {
             if co.is_member(n) {
@@ -350,58 +179,85 @@ async fn main() {
             }
         })
     };
-    let tls = tls_pair(&root, &id, admit, &Tuning::default(), None)
+    let tls = tls_pair(&root, &id, admit(&co), &Tuning::default(), None)
         .unwrap_or_else(|e| die(e.to_string()));
     let ep = outsy_transport::endpoint(a.listen, Some(tls.server), None)
         .unwrap_or_else(|e| die(format!("bind {}: {e}", a.listen)));
+    co.set_certificate(&served);
     tracing::info!(listen = %a.listen, "coordinator up");
+    #[cfg(unix)]
+    if let Some(path) = a.admin_socket.clone() {
+        let listener = admin::bind(&path).unwrap_or_else(|e| die(format!("admin socket: {e}")));
+        tokio::spawn(admin::serve(co.clone(), listener));
+    }
+    #[cfg(not(unix))]
+    if a.admin_socket.is_some() {
+        die("--admin-socket needs a Unix system".into());
+    }
+    if let Some(addr) = a.metrics {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .unwrap_or_else(|e| die(format!("metrics {addr}: {e}")));
+        tokio::spawn({
+            let co = co.clone();
+            outsy_transport::metrics::serve(listener, Arc::new(move || co.metrics()))
+        });
+    }
+    {
+        // Follow another coordinator sharing this state directory.
+        let co = co.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let c = co.clone();
+                let _ = tokio::task::spawn_blocking(move || c.sync()).await;
+            }
+        });
+    }
+    {
+        // Keep the lease fresh and the membership listed, when allowed to.
+        let co = co.clone();
+        tokio::spawn(async move {
+            let every = Duration::from_secs(env_secs("OUTSY_MAINTAIN_SECS", 30));
+            loop {
+                let c = co.clone();
+                let done = tokio::task::spawn_blocking(move || c.maintain())
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(e) = done {
+                    tracing::warn!("cannot update the policy: {e}");
+                }
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
     {
         // Pick up a re-issued coordinator certificate or issuer, and say when one is running out.
         let (co, ep, root) = (co.clone(), ep.clone(), root.clone());
         let (cert, key) = (a.cert.clone(), a.key.clone());
         tokio::spawn(async move {
-            let every = std::env::var("OUTSY_CERT_CHECK_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(60u64)
-                .max(1);
-            let mut warned =
-                std::time::Instant::now().checked_sub(std::time::Duration::from_secs(86_400));
+            let every = env_secs("OUTSY_CERT_CHECK_SECS", 60);
+            let mut warned = std::time::Instant::now().checked_sub(Duration::from_secs(86_400));
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
-                let admit: outsy_transport::Admit = {
-                    let co = co.clone();
-                    Arc::new(move |n: &str| {
-                        if co.is_member(n) {
-                            Ok(())
-                        } else {
-                            Err("not a member".into())
-                        }
-                    })
-                };
+                tokio::time::sleep(Duration::from_secs(every)).await;
                 match outsy_transport::reload_server_certificate(
                     &ep,
                     &cert,
                     &key,
                     &root,
-                    admit,
+                    admit(&co),
                     &mut served,
                 ) {
-                    Ok(true) => tracing::info!("coordinator certificate reloaded"),
+                    Ok(true) => {
+                        co.set_certificate(&served);
+                        tracing::info!("coordinator certificate reloaded");
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         tracing::warn!("new certificate not usable, keeping the current one: {e}")
                     }
                 }
-                if let Some(next) = std::fs::read_to_string(co.dir.join("issuer.json"))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<IssuerCredential>(&s).ok())
-                {
-                    if next.cert_pem != co.issuer().cert_pem {
-                        *co.issuer.write().unwrap_or_else(|e| e.into_inner()) = next;
-                        tracing::info!("issuer reloaded");
-                    }
-                }
+                co.reload_issuer();
                 if warned
                     .map(|w| w.elapsed().as_secs() >= 86_400)
                     .unwrap_or(true)
@@ -421,12 +277,39 @@ async fn main() {
             }
         });
     }
+    // One address may not take all the handshakes.
+    let handshakes = limit::Limiter::new(50.0, 200.0);
+    // Say goodbye on the way out, so nodes reconnect now instead of waiting
+    // for the connection to idle out.
+    {
+        let ep = ep.clone();
+        tokio::spawn(async move {
+            stop_signal().await;
+            ep.close(0u32.into(), b"shutting down");
+        });
+    }
     while let Some(inc) = ep.accept().await {
+        // Under pressure, make the sender prove it owns its address first.
+        if ep.open_connections() > 512 && !inc.remote_address_validated() {
+            let _ = inc.retry();
+            continue;
+        }
+        if !handshakes.allow(inc.remote_address().ip()) {
+            co.count_refused("rate_limited");
+            inc.ignore();
+            continue;
+        }
         let co = co.clone();
         tokio::spawn(async move {
-            if let Ok(conn) = inc.await {
-                serve_conn(co, conn).await;
+            match tokio::time::timeout(Duration::from_secs(10), inc).await {
+                Ok(Ok(conn)) => {
+                    co.count_handshake();
+                    serve_conn(co, conn).await;
+                }
+                _ => co.count_refused("handshake"),
             }
         });
     }
+    // Only closing ends the loop; let the close packets leave before exiting.
+    let _ = tokio::time::timeout(Duration::from_secs(2), ep.wait_idle()).await;
 }

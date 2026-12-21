@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(
@@ -56,10 +58,15 @@ struct Args {
     /// Idle seconds before a remote peer's forwarding socket is released.
     #[arg(long, default_value_t = 120)]
     idle_secs: u64,
+    /// Also accept TCP here (e.g. 0.0.0.0:443) for callers whose network
+    /// drops UDP. The session inside stays end to end encrypted.
+    #[arg(long)]
+    tcp: Option<SocketAddr>,
 }
 
 struct Client {
     sock: Arc<UdpSocket>,
+    target: Arc<Mutex<SocketAddr>>,
     last: Instant,
     reply: tokio::task::AbortHandle,
 }
@@ -112,6 +119,8 @@ struct Alloc {
     budget: Budget,
     forwarded: AtomicU64,
     dropped: AtomicU64,
+    /// Where to announce the port given to each new caller.
+    opened: Mutex<Option<mpsc::Sender<u16>>>,
 }
 
 struct Relay {
@@ -178,6 +187,7 @@ async fn allocate(r: &Arc<Relay>, node: &str, conn: &quinn::Connection) -> Relay
         budget: Budget::new(r.args.rate_mbps),
         forwarded: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
+        opened: Mutex::new(None),
     });
     if let Some(old) = r
         .allocs
@@ -227,14 +237,17 @@ async fn forward(r: Arc<Relay>, al: Arc<Alloc>) {
             let mut cl = al.clients.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = cl.get_mut(&from) {
                 c.last = Instant::now();
-                Some(c.sock.clone())
+                Some((c.sock.clone(), c.target.clone()))
             } else if cl.len() >= r.args.max_clients
                 || !al
                     .expected
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&from.ip())
-                || cl.keys().filter(|a| a.ip() == from.ip()).count() >= MAX_CLIENTS_PER_ADDRESS
+                // TCP callers all arrive from this machine.
+                || (from.ip() != own_address(r.args.listen.ip())
+                    && cl.keys().filter(|a| a.ip() == from.ip()).count()
+                        >= MAX_CLIENTS_PER_ADDRESS)
             {
                 None
             } else {
@@ -243,9 +256,20 @@ async fn forward(r: Arc<Relay>, al: Arc<Alloc>) {
                         let s = Arc::new(s);
                         let (public, s2, budget) =
                             (al.public.clone(), s.clone(), al.budget.clone());
+                        let node_at = Arc::new(Mutex::new(target));
+                        let learned = node_at.clone();
                         let reply = tokio::spawn(async move {
                             let mut b = vec![0u8; 2048];
-                            while let Ok((n, _)) = s2.recv_from(&mut b).await {
+                            while let Ok((n, source)) = s2.recv_from(&mut b).await {
+                                // Behind a strict NAT the node reaches this
+                                // socket from another port than the one first seen.
+                                {
+                                    let mut at = learned.lock().unwrap_or_else(|e| e.into_inner());
+                                    if source.ip() != at.ip() {
+                                        continue;
+                                    }
+                                    *at = source;
+                                }
                                 if budget.take(n) {
                                     let _ = public.send_to(&b[..n], from).await;
                                 }
@@ -256,19 +280,27 @@ async fn forward(r: Arc<Relay>, al: Arc<Alloc>) {
                             from,
                             Client {
                                 sock: s.clone(),
+                                target: node_at.clone(),
                                 last: Instant::now(),
                                 reply,
                             },
                         );
-                        Some(s)
+                        if let Some(tx) =
+                            al.opened.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let port = s.local_addr().map(|a| a.port()).unwrap_or(0);
+                            let _ = tx.try_send(port);
+                        }
+                        Some((s, node_at))
                     }
                     None => None,
                 }
             }
         };
         match sock {
-            Some(s) => {
-                let _ = s.send_to(&buf[..n], target).await;
+            Some((s, node_at)) => {
+                let to = *node_at.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.send_to(&buf[..n], to).await;
                 al.forwarded.fetch_add(1, Ordering::Relaxed);
             }
             None => {
@@ -304,6 +336,57 @@ fn expect(al: &Alloc, from: IpAddr, keep: Duration) {
     }
 }
 
+/// The address this relay's own traffic to itself comes from.
+fn own_address(listen: IpAddr) -> IpAddr {
+    match listen {
+        IpAddr::V4(a) if a.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(a) if a.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        a => a,
+    }
+}
+
+/// TCP callers: each names a member, and its bytes go to that member's port.
+async fn serve_tcp(r: Arc<Relay>, listener: tokio::net::TcpListener) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(512));
+    loop {
+        let Ok((mut tcp, from)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let r = r.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let hello = async {
+                let len = tcp.read_u8().await.ok()?;
+                let mut name = vec![0; usize::from(len)];
+                tcp.read_exact(&mut name).await.ok()?;
+                String::from_utf8(name).ok()
+            };
+            let Ok(Some(node)) = tokio::time::timeout(Duration::from_secs(5), hello).await else {
+                return;
+            };
+            let al = r
+                .allocs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&node)
+                .cloned();
+            let Some(al) = al else { return };
+            let Ok(port) = al.public.local_addr().map(|a| a.port()) else {
+                return;
+            };
+            let here = own_address(r.args.listen.ip());
+            expect(&al, here, Duration::from_secs(r.args.idle_secs));
+            if let Err(e) = outsy_sdk::tcp::carry(tcp, SocketAddr::new(here, port)).await {
+                tracing::debug!(%from, "tcp caller ended: {e}");
+            }
+        });
+    }
+}
+
 async fn serve_conn(r: Arc<Relay>, conn: quinn::Connection) {
     let Some(node) = peer_node_id(&conn) else {
         conn.close(3u32.into(), b"node certificate required");
@@ -331,6 +414,30 @@ async fn serve_conn(r: Arc<Relay>, conn: quinn::Connection) {
             };
             let resp = match req {
                 RelayReq::Allocate => allocate(&r, &node, &conn).await,
+                RelayReq::Listen => {
+                    let al = r
+                        .allocs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&node)
+                        .cloned();
+                    let Some(al) = al else { return };
+                    let (opened, mut ports) = mpsc::channel(32);
+                    *al.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened);
+                    loop {
+                        tokio::select! {
+                            port = ports.recv() => {
+                                let Some(port) = port else { break };
+                                let open = RelayResp::Open { port };
+                                if ctl::write_msg(&mut tx, &open).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = tx.stopped() => break,
+                        }
+                    }
+                    return;
+                }
                 RelayReq::Resolve { node: target } => {
                     let al = r
                         .allocs
@@ -459,6 +566,12 @@ async fn main() {
                 }
             }
         });
+    }
+    if let Some(addr) = relay.args.tcp {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .unwrap_or_else(|e| die(format!("tcp {addr}: {e}")));
+        tokio::spawn(serve_tcp(relay.clone(), listener));
     }
     while let Some(inc) = ep.accept().await {
         let r = relay.clone();

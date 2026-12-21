@@ -43,6 +43,7 @@ use outsy_transport::quinn;
 
 pub mod files;
 mod link;
+mod member;
 mod metrics;
 mod node;
 mod policy;
@@ -51,8 +52,11 @@ pub mod tcp;
 pub mod wire;
 
 pub use link::Link;
+pub use member::{
+    Event, Member, MemberConfig, MemberError, Offer, RelayAt, Request, Route, ServiceStream,
+};
 pub use metrics::PathMetrics;
-pub use node::{Config, Error, Node, Path};
+pub use node::{Config, Error, Node, Path, REVOKED};
 pub use outsy_qos::{Budget, Class, ClassStats};
 pub use policy::PolicyAuthorizer;
 pub use session::{Authorizer, Datagram, Flow, FlowSpec, Incoming, SendError, Session, DENIED};

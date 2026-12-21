@@ -51,6 +51,10 @@ pub struct NetConfig {
     /// Maximum lifetime of one peer session before a fresh hybrid handshake.
     #[serde(default = "d_session")]
     pub max_session_secs: u64,
+    /// Serve Prometheus metrics here, e.g. "127.0.0.1:9465". Off by default;
+    /// the endpoint has no authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<SocketAddr>,
 }
 
 fn d_tun() -> String {
@@ -76,6 +80,7 @@ impl Default for NetConfig {
             dns_listen: d_dns(),
             underlay_bind: None,
             max_session_secs: d_session(),
+            metrics: None,
         }
     }
 }

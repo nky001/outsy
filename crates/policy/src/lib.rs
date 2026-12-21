@@ -81,6 +81,8 @@ pub struct AliasMap {
 pub struct Compiled {
     pub policy: Policy,
     pub digest: String,
+    /// See `SignedPolicy::root_generation`.
+    pub root_generation: u64,
     pub nodes: HashMap<String, Node>,
     pub aliases: Vec<AliasMap>,
     /// Temporary grants that have run out; kept only to explain a refusal.
@@ -90,22 +92,28 @@ pub struct Compiled {
 impl Compiled {
     /// Verify and compile a signed snapshot.
     ///
-    /// `have` is the highest generation already accepted (stale and replayed
-    /// snapshots are rejected); `now` is wall-clock seconds.
+    /// `have` is the `(root generation, generation)` already accepted (stale
+    /// and replayed snapshots are rejected); `now` is wall-clock seconds.
     pub fn accept(
         signed: &SignedPolicy,
         bundle: &TrustBundle,
-        have: Option<u64>,
+        have: Option<(u64, u64)>,
         now: u64,
     ) -> Result<Compiled, Reject> {
         let p = signed
             .verify(bundle)
             .map_err(|e| Reject::new(Code::AuthFailed, e.to_string()))?;
-        if let Some(h) = have {
-            if p.generation < h {
+        let root = signed
+            .root_generation(bundle)
+            .map_err(|e| Reject::new(Code::AuthFailed, e.to_string()))?;
+        if let Some((have_root, have)) = have {
+            if (root, p.generation) < (have_root, have) {
                 return Err(Reject::new(
                     Code::Stale,
-                    format!("generation {} is older than accepted {h}", p.generation),
+                    format!(
+                        "generation {} (root {root}) is older than accepted {have} (root {have_root})",
+                        p.generation
+                    ),
                 ));
             }
         }
@@ -134,6 +142,7 @@ impl Compiled {
         }
         let mut c = Self::from_policy(p, &signed.memberships, now);
         c.digest = signed.digest();
+        c.root_generation = root;
         Ok(c)
     }
 
@@ -150,15 +159,12 @@ impl Compiled {
             claims.entry(m.invite.as_str()).or_default().push(m);
         }
         for inv in &policy.invites {
-            if inv.expires_at <= now {
-                continue;
-            }
             let Some(list) = claims.get(inv.id.as_str()) else {
                 continue;
             };
             let valid: Vec<&&MembershipProof> = list
                 .iter()
-                .filter(|m| m.verify(&policy.tenant, inv))
+                .filter(|m| m.verify(&policy.tenant, inv) && claim_live(m, inv, now))
                 .collect();
             let mut ids: Vec<&str> = valid.iter().map(|m| m.node_id.as_str()).collect();
             ids.sort();
@@ -176,6 +182,10 @@ impl Compiled {
                 overlay_v4: inv.overlay_v4,
                 overlay_v6: inv.overlay_v6,
                 source_prefixes: vec![],
+                invited: Some(Invited {
+                    invite: inv.id.clone(),
+                    at: redeemed_at(valid[0], inv),
+                }),
             });
         }
         for r in &policy.revoked_nodes {
@@ -195,6 +205,7 @@ impl Compiled {
             }
         }
         let mut c = Compiled {
+            root_generation: policy.generation,
             policy,
             digest: String::new(),
             nodes,
@@ -402,6 +413,65 @@ impl Compiled {
             })
             .collect()
     }
+}
+
+/// When a claim counts from. The coordinator's timestamp is not signed, so it
+/// is never allowed past the invite's own expiry.
+fn redeemed_at(m: &MembershipProof, inv: &Invite) -> u64 {
+    let latest = inv.expires_at.saturating_add(MAX_SKEW_SECS);
+    m.redeemed_at.unwrap_or(inv.expires_at).min(latest)
+}
+
+/// A redeemed invite keeps its device a member for the grace period, whether or
+/// not the invite itself has expired since.
+fn claim_live(m: &MembershipProof, inv: &Invite, now: u64) -> bool {
+    now < redeemed_at(m, inv).saturating_add(CLAIM_GRACE_SECS)
+}
+
+/// Turn every redeemed invite into a listed member and drop the invite, ready to
+/// be signed. An invite claimed by two different devices is left alone, and a
+/// claim past its grace period is ignored. Returns the ids of the new members.
+pub fn adopt_claims(policy: &mut Policy, claims: &[MembershipProof], now: u64) -> Vec<String> {
+    let mut added = vec![];
+    let mut used = vec![];
+    for inv in &policy.invites {
+        let mine: Vec<&MembershipProof> = claims
+            .iter()
+            .filter(|m| m.verify(&policy.tenant, inv) && claim_live(m, inv, now))
+            .collect();
+        let Some(first) = mine.first() else { continue };
+        if mine.iter().any(|m| m.node_id != first.node_id) {
+            continue;
+        }
+        used.push(inv.id.clone());
+        let id = first.node_id.clone();
+        if policy.revoked_nodes.contains(&id) || policy.nodes.iter().any(|n| n.id == id) {
+            continue;
+        }
+        let mut name = inv.name.clone();
+        let mut n = 2;
+        while policy.nodes.iter().any(|x| x.name == name) {
+            name = format!("{}-{n}", inv.name);
+            n += 1;
+        }
+        policy.nodes.push(Node {
+            id: id.clone(),
+            name,
+            role: inv.role,
+            site: inv.site.clone(),
+            groups: inv.groups.clone(),
+            overlay_v4: inv.overlay_v4,
+            overlay_v6: inv.overlay_v6,
+            source_prefixes: vec![],
+            invited: Some(Invited {
+                invite: inv.id.clone(),
+                at: redeemed_at(first, inv),
+            }),
+        });
+        added.push(id);
+    }
+    policy.invites.retain(|i| !used.contains(&i.id));
+    added
 }
 
 /// Which alias blocks does each prefix of the pool still have free; used by

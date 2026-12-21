@@ -46,8 +46,8 @@
 outsy site create home --endpoint 203.0.113.5:7443
 outsy site export home --cidr 192.168.1.0/24 --interface eth1
 outsy service add home printer --addr 192.168.1.50 --port 9100
-outsy grant add --to group:family --action connect --site home --service printer</code></pre><h2>2. Invite your devices</h2><p>One invite for the machine at the site, called the gateway, and one for each laptop. Each invite works once.</p><pre class="term" tabindex="0"><code>outsy invite create --name gw-home --role gateway --site home --out gw-home.invite
-outsy invite create --name laptop --group family --out laptop.invite
+outsy grant add --to group:family --action connect --site home --service printer</code></pre><h2>2. Invite your devices</h2><p>One invite for the machine at the site, called the gateway, and one for each laptop. Each invite works once.</p><pre class="term" tabindex="0"><code>outsy invite create --name gw-home --role gateway --site home --valid-for 24h --out gw-home.invite
+outsy invite create --name laptop --group family --valid-for 24h --out laptop.invite
 outsy policy diff
 outsy policy sign --out policy.signed.json
 outsy network fingerprint</code></pre><h2>3. Prepare the server</h2><p>A small Linux server that both sides can reach. Create its files on your computer.</p><pre class="term" tabindex="0"><code>outsy network export-control --out control-state
@@ -70,7 +70,7 @@ outsy explain printer.home --probe</code></pre>
 </main>
 <footer><div class="wrap">
   <p>Made by <a href="https://niti.life" rel="author">Nitish</a>. Write to <a href="mailto:hello@niti.life">hello@niti.life</a>.</p>
-  <p>Version 0.2.0, free under MIT or Apache-2.0.</p>
+  <p>Version 0.3.0, free under MIT or Apache-2.0.</p>
 </div></footer>
 </body>
 </html>

@@ -857,7 +857,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "outsy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "console",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-control"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "outsy-model",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-discovery"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "outsy-model",
  "outsy-policy",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-helper"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "ipnet",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "outsy-sdk",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ipnet",
  "serde",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "ipnet",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-node"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ipnet",
  "libc",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ipnet",
  "libc",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ipnet",
  "libc",
@@ -990,16 +990,17 @@ dependencies = [
 
 [[package]]
 name = "outsy-qos"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "outsy-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "outsy-model",
  "outsy-node",
  "outsy-policy",
+ "outsy-sdk",
  "outsy-transport",
  "outsy-trust",
  "serde_json",
@@ -1010,14 +1011,17 @@ dependencies = [
 
 [[package]]
 name = "outsy-sdk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "outsy-model",
+ "outsy-node",
  "outsy-policy",
  "outsy-qos",
  "outsy-transport",
  "outsy-trust",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",
@@ -1026,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-transport"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "outsy-model",
@@ -1045,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "outsy-trust"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1064,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "outsyd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "clap",

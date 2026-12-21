@@ -185,6 +185,50 @@ fn peer_status(sh: &Shared) -> Vec<PeerStatus> {
     v
 }
 
+/// Prometheus text. Peer labels are node ids from signed policy.
+pub fn metrics(sh: &Shared) -> String {
+    use std::fmt::Write;
+    let c = sh.policy();
+    let mut out = String::new();
+    let peers = peer_status(sh);
+    let _ = writeln!(out, "outsy_peers_online {}", peers.len());
+    let _ = writeln!(out, "outsy_policy_generation {}", c.policy.generation);
+    let _ = writeln!(
+        out,
+        "outsy_lease_seconds {}",
+        c.policy
+            .expires_at
+            .saturating_sub(outsy_policy::wall_secs())
+    );
+    if let Ok((_, chain, _)) = sh.store.identity() {
+        if let Ok(days) = outsy_trust::cert_days_left(&chain) {
+            let _ = writeln!(out, "outsy_cert_days_left {days}");
+        }
+    }
+    let kx = outsy_transport::kx_stats();
+    let _ = writeln!(out, "outsy_handshakes_total {}", kx.hybrid_completed);
+    for (reason, n) in sh.engine.stats.snapshot() {
+        let _ = writeln!(out, "outsy_refused_total{{reason=\"{reason}\"}} {n}");
+    }
+    for pc in sh.conns.read().unwrap_or_else(|e| e.into_inner()).values() {
+        let path = if pc.via_relay { "relay" } else { "direct" };
+        let id = &pc.id;
+        let st = pc.conn.stats();
+        let _ = writeln!(
+            out,
+            "outsy_peer_rtt_seconds{{peer=\"{id}\",path=\"{path}\"}} {}",
+            pc.conn.rtt().as_secs_f64()
+        );
+        for (direction, bytes) in [("tx", st.udp_tx.bytes), ("rx", st.udp_rx.bytes)] {
+            let _ = writeln!(
+                out,
+                "outsy_peer_bytes{{peer=\"{id}\",path=\"{path}\",direction=\"{direction}\"}} {bytes}"
+            );
+        }
+    }
+    out
+}
+
 async fn status(sh: &Arc<Shared>) -> Status {
     let c = sh.policy();
     let me = c.nodes.get(&sh.node_id);

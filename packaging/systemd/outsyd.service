@@ -5,6 +5,10 @@ Wants=network-online.target
 Requires=outsy-helper.service
 
 [Service]
+# To keep the device key off the disk in plain form, seal it to this machine's
+# TPM after enrolling, delete identity/key.pem, and uncomment the next line:
+#   systemd-creds encrypt --name=outsy-device-key identity/key.pem /etc/outsy/device-key.cred
+#LoadCredentialEncrypted=outsy-device-key:/etc/outsy/device-key.cred
 Type=simple
 User=outsy
 Group=outsy

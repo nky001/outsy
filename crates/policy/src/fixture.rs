@@ -54,6 +54,9 @@ pub fn base_policy(tenant: &str) -> Policy {
         ],
         retired_aliases: vec![],
         revoked_nodes: vec![],
+        revoked_operators: vec![],
+        control: vec![],
+        pq_signer: None,
     }
 }
 
@@ -81,6 +84,7 @@ pub fn node(id: &str, name: &str, role: Role, site: Option<&str>, n: u8, groups:
         overlay_v4: format!("198.18.0.{n}").parse().unwrap(),
         overlay_v6: format!("fd5a:1111:2222::{n:x}").parse().unwrap(),
         source_prefixes: vec![],
+        invited: None,
     }
 }
 

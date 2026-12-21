@@ -152,10 +152,30 @@ pub async fn serve(listener: TcpListener, node: SocketAddr, limit: usize) -> io:
     }
 }
 
-/// Connect to a [`serve`] relay. Returns the local address to connect a node
-/// to, and the task carrying the packets; abort it to close the path.
-pub async fn dial(server: SocketAddr) -> io::Result<(SocketAddr, JoinHandle<()>)> {
-    let tcp = TcpStream::connect(server).await?;
+/// Carry one accepted TCP connection to the UDP address `to`, for a server
+/// that decides the destination itself.
+pub async fn carry(tcp: TcpStream, to: SocketAddr) -> io::Result<()> {
+    let local = if to.ip().is_loopback() {
+        loopback_for(to)
+    } else if to.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    pump(tcp, UdpSocket::bind(local).await?, Some(to)).await
+}
+
+/// Like [`dial`], through `outsy-relay --tcp`, to the member `node`.
+pub async fn dial_node(server: SocketAddr, node: &str) -> io::Result<(SocketAddr, JoinHandle<()>)> {
+    let len = u8::try_from(node.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "node id too long"))?;
+    let mut tcp = TcpStream::connect(server).await?;
+    tcp.write_all(&[len]).await?;
+    tcp.write_all(node.as_bytes()).await?;
+    path_over(tcp).await
+}
+
+async fn path_over(tcp: TcpStream) -> io::Result<(SocketAddr, JoinHandle<()>)> {
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let local = udp.local_addr()?;
     let task = tokio::spawn(async move {
@@ -164,4 +184,10 @@ pub async fn dial(server: SocketAddr) -> io::Result<(SocketAddr, JoinHandle<()>)
         }
     });
     Ok((local, task))
+}
+
+/// Connect to a [`serve`] relay. Returns the local address to connect a node
+/// to, and the task carrying the packets; abort it to close the path.
+pub async fn dial(server: SocketAddr) -> io::Result<(SocketAddr, JoinHandle<()>)> {
+    path_over(TcpStream::connect(server).await?).await
 }

@@ -1,3 +1,22 @@
+## 0.3.0
+
+- **Members outlive their invite.** A redeemed invite keeps its device a member for 7 days, and permanently once a policy lists it. Invites are now usable for 1 hour by default instead of 24.
+- **Operator keys.** `outsy operator issue` delegates chosen powers to the coordinator so the root key can stay offline. `outsy operator revoke` withdraws them.
+- **Pushed policy.** Nodes hold a stream to the coordinator, so joins and revocations arrive in seconds.
+- **Join tokens.** `outsy invite create --token` and `outsy join`.
+- **Coordinator addresses in the signed policy**, so it can move. Two coordinators can share one state directory.
+- **Automatic path choice for applications**: direct, through both NATs, relayed, or TCP (`outsy-relay --tcp`).
+- **`outsy_sdk::Member`**: `Node::open`, `serve` and `stream` by service name, joining, pushed policy, revocation, certificate renewal, events and metrics.
+- **Hybrid Ed25519 and ML-DSA-65 signatures** for policies and operator certificates (`outsy network init --hybrid`, `outsy network add-pq`).
+- **Admin socket** (`outsy server`), Prometheus metrics on coordinator and nodes, per-address limits and wrong-clock messages.
+- **Sealed device keys** through systemd credentials.
+- **Signed releases**: Sigstore attestations (`gh attestation verify`), and reproducible deb and rpm packaging.
+- `outsy member list` and `outsy policy pull`.
+
+Upgrade the coordinator and every node together. Older versions refuse policies that use the new fields.
+
+## 0.2.0
+
 Outsy can now be built into your own applications, with a transport for real-time use: remote screens, calls and control.
 
 **New crates**

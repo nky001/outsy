@@ -4,7 +4,7 @@ use outsy_qos::Budget;
 use outsy_transport::quinn;
 use outsy_transport::{Admit, Identity, TransportError, Tuning};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -74,8 +74,9 @@ const UDP_PATIENCE: Duration = Duration::from_secs(3);
 /// same as for the tunnel; there is no weaker mode.
 pub struct Node {
     ep: quinn::Endpoint,
-    client: quinn::ClientConfig,
+    client: RwLock<quinn::ClientConfig>,
     cfg: Arc<Config>,
+    live: Live,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Session>>,
 }
 
@@ -93,11 +94,13 @@ impl Node {
         let ep = outsy_transport::endpoint(addr, Some(tls.server), Some(tls.client.clone()))?;
         let cfg = Arc::new(cfg);
         let (tx, rx) = mpsc::channel(32);
-        tokio::spawn(accept_loop(ep.clone(), cfg.clone(), tx));
+        let live = Live::default();
+        tokio::spawn(accept_loop(ep.clone(), cfg.clone(), live.clone(), tx));
         Ok(Node {
             ep,
-            client: tls.client,
+            client: RwLock::new(tls.client),
             cfg,
+            live,
             incoming: tokio::sync::Mutex::new(rx),
         })
     }
@@ -110,7 +113,7 @@ impl Node {
     pub async fn connect(&self, addr: SocketAddr, peer: &str) -> Result<Session, Error> {
         let conn = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            outsy_transport::dial_with(&self.ep, self.client.clone(), addr, peer),
+            outsy_transport::dial_with(&self.ep, self.client_config(), addr, peer),
         )
         .await
         .map_err(|_| Error::Connect("timed out".into()))??;
@@ -118,7 +121,63 @@ impl Node {
             conn.close(1u32.into(), b"wrong peer");
             return Err(Error::WrongPeer);
         }
-        Ok(start(&self.cfg, conn, peer.to_owned()))
+        Ok(start(&self.cfg, &self.live, conn, peer.to_owned()))
+    }
+
+    fn client_config(&self) -> quinn::ClientConfig {
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Present a new certificate from now on. The port and every open session
+    /// stay; only later handshakes see it.
+    pub fn replace_identity(&self, identity: &Identity) -> Result<(), Error> {
+        let tls = outsy_transport::tls_pair_for(
+            &[ALPN_APP],
+            ALPN_APP,
+            &self.cfg.root_der,
+            identity,
+            self.cfg.admit.clone(),
+            &self.cfg.tuning,
+            None,
+        )?;
+        self.ep.set_server_config(Some(tls.server));
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = tls.client;
+        Ok(())
+    }
+
+    /// End every session with peers `keep` rejects, telling them they were
+    /// revoked.
+    pub fn retain_peers(&self, keep: impl Fn(&str) -> bool) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(peer, conn)| {
+            if conn.close_reason().is_some() {
+                return false;
+            }
+            let kept = keep(peer);
+            if !kept {
+                conn.close(REVOKED.into(), b"revoked");
+            }
+            kept
+        });
+    }
+
+    /// Live sessions: peer id, round-trip time, bytes sent and received.
+    pub fn peer_stats(&self) -> Vec<(String, std::time::Duration, u64, u64)> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter()
+            .filter(|(_, c)| c.close_reason().is_none())
+            .map(|(peer, c)| {
+                let st = c.stats();
+                (peer.clone(), c.rtt(), st.udp_tx.bytes, st.udp_rx.bytes)
+            })
+            .collect()
+    }
+
+    pub(crate) fn endpoint(&self) -> &quinn::Endpoint {
+        &self.ep
     }
 
     /// Connect over UDP, or through the TCP relay at `relay` if UDP gets no
@@ -168,7 +227,18 @@ impl Node {
     }
 }
 
-fn start(cfg: &Config, conn: quinn::Connection, peer: String) -> Session {
+/// Connections handed out, so a revocation can reach them.
+type Live = Arc<Mutex<Vec<(String, quinn::Connection)>>>;
+
+/// The close code a peer sees when its membership was withdrawn.
+pub const REVOKED: u32 = 1;
+
+fn start(cfg: &Config, live: &Live, conn: quinn::Connection, peer: String) -> Session {
+    {
+        let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(_, c)| c.close_reason().is_none());
+        live.push((peer.clone(), conn.clone()));
+    }
     Session::start(
         conn,
         peer,
@@ -178,9 +248,9 @@ fn start(cfg: &Config, conn: quinn::Connection, peer: String) -> Session {
     )
 }
 
-async fn accept_loop(ep: quinn::Endpoint, cfg: Arc<Config>, tx: mpsc::Sender<Session>) {
+async fn accept_loop(ep: quinn::Endpoint, cfg: Arc<Config>, live: Live, tx: mpsc::Sender<Session>) {
     while let Some(inc) = ep.accept().await {
-        let (cfg, tx) = (cfg.clone(), tx.clone());
+        let (cfg, live, tx) = (cfg.clone(), live.clone(), tx.clone());
         // One slow handshake must not hold up the others.
         tokio::spawn(async move {
             let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async { inc.await }).await
@@ -191,7 +261,7 @@ async fn accept_loop(ep: quinn::Endpoint, cfg: Arc<Config>, tx: mpsc::Sender<Ses
                 conn.close(1u32.into(), b"no identity");
                 return;
             };
-            let _ = tx.send(start(&cfg, conn, peer)).await;
+            let _ = tx.send(start(&cfg, &live, conn, peer)).await;
         });
     }
 }

@@ -2,7 +2,7 @@
 
 > Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.
 
-Outsy 0.2.0 is written in Rust by Nitish (https://niti.life, hello@niti.life) and licensed under MIT or Apache-2.0. Nodes run on Linux (x86-64 and ARM64). The management command line also runs on Windows. There is no hosted service and no account.
+Outsy 0.3.0 is written in Rust by Nitish (https://niti.life, hello@niti.life) and licensed under MIT or Apache-2.0. Nodes run on Linux (x86-64 and ARM64). The management command line also runs on Windows. There is no hosted service and no account.
 
 - [Overview](https://outsy.niti.life/)
 - [Quick start](https://outsy.niti.life/quickstart/)
