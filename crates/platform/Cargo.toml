@@ -15,8 +15,8 @@ readme = false
 [dependencies]
 ipnet = "2.12.3"
 libc = "0.2.191"
-outsy-model = { version = "0.3.0", path = "../model" }
-outsy-policy = { version = "0.3.0", path = "../policy" }
+outsy-model = { version = "0.4.0", path = "../model" }
+outsy-policy = { version = "0.4.0", path = "../policy" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"

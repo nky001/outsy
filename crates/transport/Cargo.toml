@@ -26,6 +26,6 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tracing = "0.1.44"
-outsy-model = { version = "0.3.0", path = "../model" }
-outsy-trust = { version = "0.3.0", path = "../trust" }
+outsy-model = { version = "0.4.0", path = "../model" }
+outsy-trust = { version = "0.4.0", path = "../trust" }
 

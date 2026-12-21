@@ -14,12 +14,12 @@ readme = false
 
 [dependencies]
 bytes = "1.12.2"
-outsy-model = { version = "0.3.0", path = "../model" }
-outsy-node = { version = "0.3.0", path = "../node" }
-outsy-policy = { version = "0.3.0", path = "../policy" }
-outsy-qos = { version = "0.3.0", path = "../qos" }
-outsy-transport = { version = "0.3.0", path = "../transport" }
-outsy-trust = { version = "0.3.0", path = "../trust" }
+outsy-model = { version = "0.4.0", path = "../model" }
+outsy-node = { version = "0.4.0", path = "../node" }
+outsy-policy = { version = "0.4.0", path = "../policy" }
+outsy-qos = { version = "0.4.0", path = "../qos" }
+outsy-transport = { version = "0.4.0", path = "../transport" }
+outsy-trust = { version = "0.4.0", path = "../trust" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -28,6 +28,6 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "t
 tracing = "0.1.44"
 
 [dev-dependencies]
-outsy-transport = { version = "0.3.0", path = "../transport" }
+outsy-transport = { version = "0.4.0", path = "../transport" }
 serde_json = "1.0.157"
 bytes = "1.12.2"

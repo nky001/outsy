@@ -44,4 +44,6 @@ for p in "$DIST"/npm/*/; do (cd "$p" && npm pack --silent --pack-destination "$D
 # Keep only the files people download.
 find "$DIST" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
 rm -f "$DIST"/*.sha256
+# The release doubles as a flat apt repository (signed by the maintainer later).
+python3 packaging/linux/apt-index.py "$DIST"
 (cd "$DIST" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)

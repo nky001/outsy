@@ -15,9 +15,9 @@ readme = false
 [dependencies]
 arc-swap = "1.9.5"
 ipnet = "2.12.3"
-outsy-model = { version = "0.3.0", path = "../model" }
-outsy-policy = { version = "0.3.0", path = "../policy" }
+outsy-model = { version = "0.4.0", path = "../model" }
+outsy-policy = { version = "0.4.0", path = "../policy" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
-outsy-trust = { version = "0.3.0", path = "../trust" }
+outsy-trust = { version = "0.4.0", path = "../trust" }

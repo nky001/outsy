@@ -32,12 +32,15 @@ pip install outsy         # PyPI, Linux and Windows
 cargo install outsy       # from source, Rust 1.89 or newer
 ```
 
-Machines that stay connected need the services too, so use a system package from the [latest release](https://github.com/nky001/outsy/releases/latest):
+Machines that stay connected need the services too, so use a system package. On Debian and Ubuntu, add the apt repository, and `apt upgrade` keeps it current:
 
 ```sh
-sudo apt install ./outsy_0.3.0_amd64.deb          # Debian, Ubuntu
-sudo dnf install ./outsy-0.3.0-1.x86_64.rpm       # Fedora, RHEL
+curl -fsSL https://outsy.niti.life/outsy-archive.gpg | sudo tee /usr/share/keyrings/outsy.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/outsy.gpg] https://github.com/nky001/outsy/releases/latest/download/ ./" | sudo tee /etc/apt/sources.list.d/outsy.list
+sudo apt update && sudo apt install outsy
 ```
+
+The repository is signed with key `CDB1 368A CA7C 8AEC 7D24 4128 4C9B 9148 86F2 17DF` ([packaging/outsy-archive.asc](packaging/outsy-archive.asc)). On Fedora and RHEL, install the package from the [latest release](https://github.com/nky001/outsy/releases/latest): `sudo dnf install ./outsy-0.4.0-1.x86_64.rpm`.
 
 <details>
 <summary><b>Containers</b></summary>
@@ -147,7 +150,7 @@ Device certificates on a hybrid network carry an ML-DSA-65 key as well, and ever
 
 Without a TPM, the device key can be sealed with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
 
-Release files carry a Sigstore attestation: `gh attestation verify outsy_0.3.0_amd64.deb --repo nky001/outsy`. `SHA256SUMS` is also signed with the maintainer's Minisign 2 key (SLH-DSA, a post-quantum signature), which is kept off GitHub. Check it with minisign 2.0 or later, or with `pipx run minisign2`, then check the files against it:
+Release files carry a Sigstore attestation: `gh attestation verify outsy_0.4.0_amd64.deb --repo nky001/outsy`. `SHA256SUMS` is also signed with the maintainer's Minisign 2 key (SLH-DSA, a post-quantum signature), which is kept off GitHub. Check it with minisign 2.0 or later, or with `pipx run minisign2`, then check the files against it:
 
 ```sh
 minisign -V -m SHA256SUMS -x SHA256SUMS.minisig2 -P U0ztcKr1AoZzj62eCGzfXGwmPmirEeKDzICwcftAyR3Zh2SEqsOfzVeB
@@ -174,13 +177,13 @@ Four TCP streams for six seconds between isolated networks on one laptop. This c
 - A redeemed invite makes a device a member for 7 days. It stays one after that only once a policy lists it: the coordinator does so itself with an operator key, or you run `outsy policy pull` and sign.
 - Upgrade every node before using operator keys, coordinator address lists or `outsy policy pull`. Older versions refuse policies that carry them.
 - A join token holds the invite secret and the root it trusts. Send it the way you would send a password.
-- Automatic path choice, not yet released for `outsyd`: the daemon tries configured addresses and those the coordinator knows (it asks the peer to open its NAT) all at once, then the relay. A session on the relay moves to a direct path once one answers, and open connections stay up across the move. `outsy-sdk` sessions stay on the path they started on. A NAT that changes ports for every destination always needs the relay.
+- In `outsyd`, automatic path choice: the daemon tries configured addresses and those the coordinator knows (it asks the peer to open its NAT) all at once, then the relay. A session on the relay moves to a direct path once one answers, and open connections stay up across the move. `outsy-sdk` sessions stay on the path they started on. A NAT that changes ports for every destination always needs the relay.
 - `outsy-relay --tcp` accepts any TCP connection and passes it to the member it names. Members still authenticate each other end to end.
 - Two coordinators share one directory. Metrics endpoints have no authentication, so keep them on loopback. The request limits were tested against a flood from one address, not a distributed one.
-- TPM keys are not yet released. The device key stays inside the TPM, but an operator or issuer key sealed with `outsy tpm seal` is decrypted into memory while the coordinator runs; TPMs cannot sign with Ed25519 or ML-DSA. The owner hierarchy must have no password, and TPM keys have been tested against swtpm, not yet against hardware chips. A key sealed with `systemd-creds` is likewise decrypted into memory.
+- A TPM device key stays inside the TPM, but an operator or issuer key sealed with `outsy tpm seal` is decrypted into memory while the coordinator runs; TPMs cannot sign with Ed25519 or ML-DSA. The owner hierarchy must have no password, and TPM keys have been tested against swtpm, not yet against hardware chips. A key sealed with `systemd-creds` is likewise decrypted into memory.
 - Nodes run on Linux. On Windows you get the command line, or a node inside WSL2. There are no macOS or phone apps.
-- Hybrid signatures cover policies, operator certificates and, not yet released, device certificates and the handshake. Service certificates issued before `add-pq` stay classical until you reissue them. Beside a software key the ML-DSA seed is a plain file (0600); beside a TPM key it is sealed to the TPM.
-- There is no apt repository yet, and the Rust API may change before 1.0. minisign before 2.0, including the one Ubuntu 24.04 packages, cannot check the release signature; use the Sigstore attestation there.
+- Hybrid signatures cover policies, operator certificates, device certificates and the handshake. Service certificates issued before `add-pq` stay classical until you reissue them. Beside a software key the ML-DSA seed is a plain file (0600); beside a TPM key it is sealed to the TPM.
+- The Rust API may change before 1.0. minisign before 2.0, including the one Ubuntu 24.04 packages, cannot check the release signature; use the Sigstore attestation there.
 - There has been no independent security audit. Report problems as described in [SECURITY.md](SECURITY.md).
 
 ## Develop
