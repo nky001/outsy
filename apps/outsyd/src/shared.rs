@@ -47,6 +47,8 @@ pub struct Shared {
     pub relay_port: std::sync::atomic::AtomicU16,
     pub control_state: Mutex<String>,
     pub ipc_gid: Option<u32>,
+    /// Set while the policy requires ML-DSA device authentication.
+    pub pq_required: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -88,6 +90,8 @@ impl Shared {
         let lease = Lease::new(c.policy.expires_at, wall_secs());
         let c = Arc::new(c);
         self.engine.set_policy(c.clone(), lease);
+        let pq_required = c.policy.min_profile.requires_pq_auth();
+        self.pq_required.store(pq_required, Ordering::Relaxed);
         *self.signed.lock().unwrap_or_else(|e| e.into_inner()) = Some(signed);
         self.closed_by_expiry.store(false, Ordering::Relaxed);
 
@@ -118,6 +122,12 @@ impl Shared {
             if !c.is_member(&pc.id) {
                 tracing::warn!(peer = %pc.id, "peer no longer in policy: closing session");
                 pc.conn.close(1u32.into(), b"revoked");
+            } else if pq_required
+                && !outsy_transport::peer_certificate(&pc.conn)
+                    .is_some_and(|d| outsy_transport::hybrid::is_hybrid(&d))
+            {
+                tracing::warn!(peer = %pc.id, "the policy now requires ML-DSA authentication and this peer has none: closing session");
+                pc.conn.close(1u32.into(), b"hybrid required");
             }
         }
         self.note("ok");

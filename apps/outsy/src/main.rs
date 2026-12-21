@@ -200,6 +200,12 @@ enum NetworkCmd {
     },
     /// Add an ML-DSA-65 signing key to an existing network.
     AddPq,
+    /// Require every device to authenticate with ECDSA and ML-DSA-65 together.
+    RequireHybrid {
+        /// Accept classical device certificates again.
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -480,6 +486,10 @@ enum IdentityCmd {
     Init {
         #[arg(long)]
         csr_out: Option<PathBuf>,
+        /// Also make an ML-DSA-65 key, for a network that signs with one. Its
+        /// request is written beside the CSR, as `<csr>.pq`.
+        #[arg(long)]
+        hybrid: bool,
     },
     /// Install the issued certificate chain and the tenant trust bundle.
     Install {
@@ -542,6 +552,7 @@ fn main() {
             hybrid,
         ),
         Cmd::Network(NetworkCmd::AddPq) => admin::network_add_pq(&a),
+        Cmd::Network(NetworkCmd::RequireHybrid { off }) => admin::network_require_hybrid(&a, off),
         Cmd::Network(NetworkCmd::Encrypt) => admin::network_encrypt(&a),
         Cmd::Network(NetworkCmd::Fingerprint) => println!("{}", a.secrets().bundle().fingerprint()),
         Cmd::Network(NetworkCmd::ExportControl { out }) => admin::control_export(&a, &out),
@@ -696,12 +707,14 @@ fn main() {
             groups,
             out,
         }) => {
+            let pq = admin::read_pq_request(&csr);
             let csr = std::fs::read_to_string(&csr)
                 .unwrap_or_else(|e| fail(Code::NotFound, &format!("{}: {e}", csr.display())));
             let role = parse_role(&role);
             admin::node_issue(
                 &a,
                 &csr,
+                pq.as_ref(),
                 &name,
                 role,
                 site.as_deref(),
@@ -811,7 +824,7 @@ fn main() {
                 }
             }
         }
-        Cmd::Identity(IdentityCmd::Init { csr_out }) => {
+        Cmd::Identity(IdentityCmd::Init { csr_out, hybrid }) => {
             let store = Store::new(&paths.state);
             if store.identity().is_ok() {
                 fail(
@@ -821,17 +834,26 @@ fn main() {
             }
             let key = outsy_trust::DeviceKey::generate()
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
-            let csr = key
-                .csr_pem()
+            let (key_pem, csr, pq) = outsy_trust::hybrid::request(&key.to_pem(), hybrid)
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             let id = key.node_id();
             let kp = paths.state.join("identity/pending.key.pem");
-            outsy_node::state::write_atomic(&kp, key.to_pem().as_bytes(), true)
+            outsy_node::state::write_atomic(&kp, key_pem.as_bytes(), true)
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             let out = csr_out.unwrap_or_else(|| paths.state.join("identity/node.csr"));
             outsy_node::state::write_atomic(&out, csr.as_bytes(), false)
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             println!("node id {id}\ncsr {}", out.display());
+            if let Some(pq) = pq {
+                let pq_out = admin::pq_request_path(&out);
+                let text = serde_json::to_string_pretty(&pq).unwrap_or_default();
+                outsy_node::state::write_atomic(&pq_out, text.as_bytes(), false)
+                    .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+                println!(
+                    "ml-dsa request {} (hand it over with the CSR)",
+                    pq_out.display()
+                );
+            }
         }
         Cmd::Identity(IdentityCmd::Install {
             chain,

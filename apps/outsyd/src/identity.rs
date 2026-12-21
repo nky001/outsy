@@ -50,11 +50,14 @@ fn env_days(name: &str, default: i64) -> i64 {
 }
 
 /// Ask the coordinator for a new certificate for the same key and store it.
+/// On a hybrid network the request carries an ML-DSA key too, made now for a
+/// device enrolled before the network went hybrid.
 async fn renew(sh: &Shared, key_pem: &str) -> Result<(), String> {
-    let key = outsy_trust::DeviceKey::from_pem(key_pem).map_err(|e| e.to_string())?;
-    let csr_pem = key.csr_pem().map_err(|e| e.to_string())?;
+    let (key_pem, csr_pem, pq) =
+        outsy_trust::hybrid::request(key_pem, hybrid_network(sh)).map_err(|e| e.to_string())?;
+    let key_pem = key_pem.as_str();
     let conn = svc::connect_coordinator(sh).await?;
-    let r: Result<CtlResp, _> = ctl::call(&conn, &CtlReq::Renew { csr_pem }).await;
+    let r: Result<CtlResp, _> = ctl::call(&conn, &CtlReq::Renew { csr_pem, pq }).await;
     conn.close(0u32.into(), b"done");
     match r.map_err(|e| e.to_string())? {
         CtlResp::Renewed { chain_pem } => {
@@ -71,10 +74,24 @@ async fn renew(sh: &Shared, key_pem: &str) -> Result<(), String> {
     }
 }
 
+fn hybrid_network(sh: &Shared) -> bool {
+    sh.store
+        .trust()
+        .map(|b| b.pq_signer.is_some())
+        .unwrap_or(sh.bundle.pq_signer.is_some())
+}
+
+/// How this device checks peers' ML-DSA keys.
+pub fn pq_trust(sh: &Shared) -> Option<outsy_transport::PqTrust> {
+    let bundle = sh.store.trust().unwrap_or_else(|_| sh.bundle.clone());
+    outsy_transport::PqTrust::from_hex(bundle.pq_signer.as_deref()?, sh.pq_required.clone())
+}
+
 pub async fn watch(sh: Arc<Shared>, mut loaded: String) {
     let renew_before = env_days("OUTSY_RENEW_BEFORE_DAYS", 30);
     let every = Duration::from_secs(env_days("OUTSY_IDENTITY_CHECK_SECS", 60).max(1) as u64);
     let mut warned = None;
+    let mut migrated: Option<std::time::Instant> = None;
     loop {
         tokio::time::sleep(every).await;
         let Ok((key_pem, chain, _)) = sh.store.identity() else {
@@ -83,7 +100,16 @@ pub async fn watch(sh: Arc<Shared>, mut loaded: String) {
         let Ok(days) = outsy_trust::cert_days_left(&chain) else {
             continue;
         };
-        if days < renew_before && sh.cfg.control.is_some() {
+        // A network that went hybrid: get an ML-DSA key vouched for now
+        // rather than at the next renewal.
+        // Once an hour at most: the coordinator's issuer may not be hybrid yet.
+        let migrate = hybrid_network(&sh)
+            && !outsy_trust::hybrid::chain_is_hybrid(&chain)
+            && migrated.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
+        if migrate {
+            migrated = Some(std::time::Instant::now());
+        }
+        if (days < renew_before || migrate) && sh.cfg.control.is_some() {
             if let Err(e) = renew(&sh, &key_pem).await {
                 tracing::warn!("certificate renewal failed ({days} days left): {e}");
             }
@@ -98,6 +124,7 @@ pub async fn watch(sh: Arc<Shared>, mut loaded: String) {
             continue;
         }
         let built = Identity::from_pem(&chain, &key_pem)
+            .map(|id| id.with_pq_trust(pq_trust(&sh)))
             .map_err(|e| e.to_string())
             .and_then(|id| {
                 let root = sh.bundle.root_der().map_err(|e| e.to_string())?;

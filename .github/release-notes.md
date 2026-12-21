@@ -1,3 +1,11 @@
+## Not yet released
+
+- **Hybrid ECDSA and ML-DSA-65 device certificates.** On a hybrid network every certificate also carries an ML-DSA-65 key, vouched for by its issuer's ML-DSA key up to the root, and each TLS handshake is signed with both keys. Forging a device then needs a classical and a post-quantum break. A certificate with the second key must sign with both, so it cannot be stripped off. Members enrolled before move over at their next certificate check. `outsy network require-hybrid` makes every node refuse classical certificates and drop sessions that used one.
+- `outsy identity init --hybrid` writes the ML-DSA request beside the CSR; `outsy node issue` picks it up.
+- `outsy status` shows which authentication each peer used. The classical profile is ECDSA P-384, not P-256 as it said before.
+
+Upgrade the coordinator and every node before `require-hybrid`: older versions cannot read a policy that sets it.
+
 ## 0.3.0
 
 - **Members outlive their invite.** A redeemed invite keeps its device a member for 7 days, and permanently once a policy lists it. Invites are now usable for 1 hour by default instead of 24.

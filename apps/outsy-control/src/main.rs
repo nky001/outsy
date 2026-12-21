@@ -88,7 +88,8 @@ async fn serve_conn(co: Arc<Coord>, conn: quinn::Connection) {
                     invite,
                     csr_pem,
                     proof,
-                } => co.enroll_from(from.ip(), &invite, &csr_pem, proof),
+                    pq,
+                } => co.enroll_from(from.ip(), &invite, &csr_pem, proof, pq),
                 CtlReq::Find { peer } => co.find(who, from, &peer),
                 CtlReq::Policy {
                     have_generation,
@@ -96,7 +97,7 @@ async fn serve_conn(co: Arc<Coord>, conn: quinn::Connection) {
                     have_root,
                 } => co.policy_for(who, have_root, have_generation, have_memberships),
                 CtlReq::Publish { signed } => co.publish(signed),
-                CtlReq::Renew { csr_pem } => co.renew(who, &csr_pem),
+                CtlReq::Renew { csr_pem, pq } => co.renew(who, &csr_pem, pq.as_ref()),
                 CtlReq::Watch { .. } => coord::err(outsy_model::Code::Invalid, "not expected here"),
             })
             .await
@@ -167,7 +168,9 @@ async fn main() {
         operator,
     ));
     let mut served = rd(&a.cert);
-    let id = Identity::from_pem(&served, &rd(&a.key)).unwrap_or_else(|e| die(e.to_string()));
+    let id = Identity::from_pem(&served, &rd(&a.key))
+        .unwrap_or_else(|e| die(e.to_string()))
+        .with_pq_trust(co.pq_trust());
     let root = bundle.root_der().unwrap_or_else(|e| die(e.to_string()));
     let admit = |co: &Arc<Coord>| -> outsy_transport::Admit {
         let co = co.clone();
@@ -240,12 +243,13 @@ async fn main() {
             let mut warned = std::time::Instant::now().checked_sub(Duration::from_secs(86_400));
             loop {
                 tokio::time::sleep(Duration::from_secs(every)).await;
-                match outsy_transport::reload_server_certificate(
+                match outsy_transport::reload_server_certificate_pq(
                     &ep,
                     &cert,
                     &key,
                     &root,
                     admit(&co),
+                    co.pq_trust(),
                     &mut served,
                 ) {
                     Ok(true) => {

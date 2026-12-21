@@ -26,7 +26,9 @@ pub const ALPN_APP: &[u8] = b"outsy-app/1";
 /// The only key agreement the strict profile accepts.
 pub const KX_GROUP: &str = "X25519MLKEM768";
 /// Device authentication profile reported next to the key agreement.
-pub const AUTH_PROFILE: &str = "x509-ecdsa-p256 (classical)";
+pub const AUTH_PROFILE: &str = "x509-ecdsa-p384 (classical)";
+/// The same, for a certificate that also carries an ML-DSA-65 key.
+pub const HYBRID_AUTH_PROFILE: &str = "x509-ecdsa-p384 + ml-dsa-65 (hybrid)";
 
 pub const POLICY_VERSION: u32 = 1;
 
@@ -259,6 +261,17 @@ pub struct Invite {
 pub enum SecurityProfile {
     /// TLS 1.3, X25519MLKEM768 only, classical device authentication.
     HybridStrict,
+    /// As `HybridStrict`, and every device certificate must also carry an
+    /// ML-DSA-65 key vouched for by the root: nodes sign each handshake with
+    /// ECDSA and ML-DSA together and refuse peers that cannot.
+    HybridAuth,
+}
+
+impl SecurityProfile {
+    /// Whether peers must authenticate with ML-DSA-65 as well.
+    pub fn requires_pq_auth(self) -> bool {
+        matches!(self, SecurityProfile::HybridAuth)
+    }
 }
 
 /// The signed policy snapshot. Canonical bytes are whatever was signed: the

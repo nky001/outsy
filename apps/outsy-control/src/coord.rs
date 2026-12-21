@@ -2,12 +2,13 @@
 //! changes an operator key is allowed to make.
 
 use crate::limit::Limiter;
-use outsy_model::{Code, Invite, Policy, Role, CLAIM_GRACE_SECS};
+use outsy_model::{Code, Invite, Policy, Role, SecurityProfile, CLAIM_GRACE_SECS};
 use outsy_node::adminproto::Status;
 use outsy_node::ctlproto::CtlResp;
 use outsy_node::state::write_atomic;
 use outsy_policy::{adopt_claims, validate, wall_secs, Compiled};
 use outsy_transport::{ctl, quinn};
+use outsy_trust::hybrid::PqRequest;
 use outsy_trust::{
     IssuerCredential, MembershipProof, OperatorCert, OperatorCredential, Scope, SignedPolicy,
     TrustBundle,
@@ -16,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -49,6 +50,8 @@ pub struct Coord {
     refused: Mutex<BTreeMap<&'static str, u64>>,
     present: Mutex<HashMap<String, Presence>>,
     seq: AtomicU64,
+    /// Set while the policy requires ML-DSA device authentication.
+    pub pq_required: Arc<AtomicBool>,
 }
 
 pub fn err(code: Code, message: impl Into<String>) -> CtlResp {
@@ -103,6 +106,7 @@ impl Coord {
             refused: Mutex::new(BTreeMap::new()),
             present: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
+            pq_required: Arc::new(AtomicBool::new(false)),
         };
         co.recompute(&co.lock());
         co
@@ -195,6 +199,16 @@ impl Coord {
             .clone()
     }
 
+    /// How this coordinator checks members' ML-DSA keys.
+    pub fn pq_trust(&self) -> Option<outsy_transport::PqTrust> {
+        // The trust file may predate the second key; the policy names it then.
+        let key = match &self.bundle.pq_signer {
+            Some(k) => k.clone(),
+            None => self.compiled()?.policy.pq_signer.clone()?,
+        };
+        outsy_transport::PqTrust::from_hex(&key, self.pq_required.clone())
+    }
+
     pub fn issuer(&self) -> IssuerCredential {
         self.issuer
             .read()
@@ -216,6 +230,20 @@ impl Coord {
 
     pub fn set_certificate(&self, pem: &str) {
         *self.certificate.write().unwrap_or_else(|e| e.into_inner()) = pem.to_string();
+        if self.pq_required.load(Ordering::Relaxed) {
+            self.warn_if_classical();
+        }
+    }
+
+    /// Members refuse a classical coordinator once the policy requires ML-DSA.
+    fn warn_if_classical(&self) {
+        let served = self.certificate.read().unwrap_or_else(|e| e.into_inner());
+        if !served.is_empty() && !outsy_trust::hybrid::chain_is_hybrid(&served) {
+            tracing::warn!("the policy requires hybrid certificates and this coordinator's is classical: members will refuse it; reissue it with `outsy service issue`");
+        }
+        if !self.issuer().is_hybrid() {
+            tracing::warn!("the policy requires hybrid certificates and this coordinator's issuer has no ML-DSA key: copy a new issuer.json from `outsy network export-control`");
+        }
     }
 
     pub fn count_handshake(&self) {
@@ -260,6 +288,13 @@ impl Coord {
             c.root_generation = b.root_generation(&self.bundle).ok()?;
             Some(Arc::new(c))
         });
+        if let Some(c) = &c {
+            let required = c.policy.min_profile.requires_pq_auth();
+            if required && !self.pq_required.swap(true, Ordering::Relaxed) {
+                self.warn_if_classical();
+            }
+            self.pq_required.store(required, Ordering::Relaxed);
+        }
         *self.compiled.write().unwrap_or_else(|e| e.into_inner()) = c;
         // Snapshot with membership proofs, for a relay (or backup) that reads files.
         if let Some(s) = self.snapshot(i) {
@@ -569,6 +604,7 @@ impl Coord {
         invite: &str,
         csr_pem: &str,
         proof: MembershipProof,
+        pq: Option<PqRequest>,
     ) -> CtlResp {
         if !self.failed_enrollments.open(from) {
             self.count_refused("enroll_rate_limited");
@@ -577,7 +613,7 @@ impl Coord {
                 "too many failed attempts; try again later",
             );
         }
-        let resp = self.enroll(invite, csr_pem, proof);
+        let resp = self.enroll(invite, csr_pem, proof, pq.as_ref());
         if let CtlResp::Err { code, message } = &resp {
             self.failed_enrollments.allow(from);
             self.count_refused("enroll");
@@ -586,7 +622,13 @@ impl Coord {
         resp
     }
 
-    fn enroll(&self, invite: &str, csr_pem: &str, mut proof: MembershipProof) -> CtlResp {
+    fn enroll(
+        &self,
+        invite: &str,
+        csr_pem: &str,
+        mut proof: MembershipProof,
+        pq: Option<&PqRequest>,
+    ) -> CtlResp {
         let _shared = self.exclusive();
         let mut i = self.lock();
         self.refresh(&mut i);
@@ -597,9 +639,9 @@ impl Coord {
             return err(Code::AuthFailed, "stored policy does not verify");
         };
         let issuer = self.issuer();
-        let leaf = match issuer.sign_csr(csr_pem, 90) {
+        let leaf = match self.leaf_for(&issuer, p.min_profile, csr_pem, pq) {
             Ok(l) => l,
-            Err(e) => return err(Code::Invalid, format!("bad CSR: {e}")),
+            Err((code, why)) => return err(code, why),
         };
         let node_id =
             match outsy_trust::pem_to_der(&leaf).and_then(|d| outsy_trust::node_id_from_cert(&d)) {
@@ -688,17 +730,20 @@ impl Coord {
     }
 
     /// Members renew their own certificate; revoked or unknown nodes cannot.
-    pub fn renew(&self, who: Option<String>, csr_pem: &str) -> CtlResp {
+    pub fn renew(&self, who: Option<String>, csr_pem: &str, pq: Option<&PqRequest>) -> CtlResp {
         let Some(id) = who else {
             return err(Code::AuthFailed, "node certificate required");
         };
-        if !self.is_member(&id) {
+        let Some(c) = self.compiled() else {
+            return err(Code::NotFound, "no policy published yet");
+        };
+        if !c.is_member(&id) {
             return err(Code::AuthFailed, "not a member of the current policy");
         }
         let issuer = self.issuer();
-        let leaf = match issuer.sign_csr(csr_pem, 90) {
+        let leaf = match self.leaf_for(&issuer, c.policy.min_profile, csr_pem, pq) {
             Ok(l) => l,
-            Err(e) => return err(Code::Invalid, format!("bad CSR: {e}")),
+            Err((code, why)) => return err(code, why),
         };
         match outsy_trust::pem_to_der(&leaf).and_then(|d| outsy_trust::node_id_from_cert(&d)) {
             Ok(n) if n == id => {}
@@ -708,6 +753,34 @@ impl Coord {
         CtlResp::Renewed {
             chain_pem: format!("{leaf}{}", issuer.cert_pem),
         }
+    }
+
+    /// A device certificate: hybrid when the issuer and the device both have
+    /// an ML-DSA key, refused when the policy requires that and either lacks one.
+    fn leaf_for(
+        &self,
+        issuer: &IssuerCredential,
+        profile: SecurityProfile,
+        csr_pem: &str,
+        pq: Option<&PqRequest>,
+    ) -> Result<String, (Code, String)> {
+        if profile.requires_pq_auth() {
+            if !issuer.is_hybrid() {
+                return Err((
+                    Code::Invalid,
+                    "the policy requires hybrid certificates but this coordinator's issuer has no ML-DSA key; export it again with `outsy network export-control`".into(),
+                ));
+            }
+            if pq.is_none() {
+                return Err((
+                    Code::AuthFailed,
+                    "this network requires hybrid (ECDSA + ML-DSA-65) certificates; update this device's Outsy".into(),
+                ));
+            }
+        }
+        issuer
+            .sign_csr_hybrid(csr_pem, 90, pq)
+            .map_err(|e| (Code::Invalid, format!("bad CSR: {e}")))
     }
 
     /// The policy, if it is newer than what the node says it holds.

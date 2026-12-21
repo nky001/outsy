@@ -18,7 +18,7 @@ use outsy_trust::{SignedPolicy, TrustBundle};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -128,9 +128,27 @@ struct Relay {
     allocs: Mutex<HashMap<String, Arc<Alloc>>>,
     policy: RwLock<Option<Arc<Compiled>>>,
     bundle: TrustBundle,
+    /// Set while the policy requires ML-DSA device authentication.
+    pq_required: Arc<AtomicBool>,
 }
 
 impl Relay {
+    fn pq_trust(&self) -> Option<outsy_transport::PqTrust> {
+        // The trust file may predate the second key; the policy names it then.
+        let key = match &self.bundle.pq_signer {
+            Some(k) => k.clone(),
+            None => self
+                .policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()?
+                .policy
+                .pq_signer
+                .clone()?,
+        };
+        outsy_transport::PqTrust::from_hex(&key, self.pq_required.clone())
+    }
+
     fn is_member(&self, id: &str) -> bool {
         self.policy
             .read()
@@ -148,7 +166,11 @@ impl Relay {
             return;
         };
         match Compiled::accept(&sp, &self.bundle, None, wall_secs()) {
-            Ok(c) => *self.policy.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(c)),
+            Ok(c) => {
+                self.pq_required
+                    .store(c.policy.min_profile.requires_pq_auth(), Ordering::Relaxed);
+                *self.policy.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(c))
+            }
             Err(e) => {
                 // An expired or invalid policy admits nobody: fail closed.
                 tracing::warn!("policy unusable: {e}");
@@ -492,8 +514,10 @@ async fn main() {
         allocs: Mutex::new(HashMap::new()),
         policy: RwLock::new(None),
         bundle,
+        pq_required: Arc::new(AtomicBool::new(false)),
     });
     relay.reload();
+    let id = id.with_pq_trust(relay.pq_trust());
     {
         let r = relay.clone();
         tokio::spawn(async move {
@@ -539,12 +563,13 @@ async fn main() {
                         }
                     })
                 };
-                match outsy_transport::reload_server_certificate(
+                match outsy_transport::reload_server_certificate_pq(
                     &ep,
                     &cert,
                     &key,
                     &root,
                     admit,
+                    r.pq_trust(),
                     &mut served,
                 ) {
                     Ok(true) => tracing::info!("relay certificate reloaded"),

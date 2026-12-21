@@ -2,6 +2,7 @@
 //! (ALPN outsy-relay/1). One request per QUIC stream, see `outsy_transport::ctl`.
 
 use outsy_model::Code;
+use outsy_trust::hybrid::PqRequest;
 use outsy_trust::{MembershipProof, SignedPolicy};
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,9 @@ pub enum CtlReq {
         invite: String,
         csr_pem: String,
         proof: MembershipProof,
+        /// The device's ML-DSA-65 key, on a hybrid network. Older clients leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq: Option<PqRequest>,
     },
     /// Newer policy (or newer membership proofs) than I hold? Needs a node certificate.
     Policy {
@@ -38,7 +42,11 @@ pub enum CtlReq {
     /// Hand the coordinator a newly signed policy. The signature is the credential.
     Publish { signed: SignedPolicy },
     /// A fresh certificate for the key this node already authenticates with.
-    Renew { csr_pem: String },
+    Renew {
+        csr_pem: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq: Option<PqRequest>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

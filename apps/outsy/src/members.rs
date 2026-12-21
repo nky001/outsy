@@ -35,13 +35,14 @@ pub fn enroll(
     let key =
         outsy_trust::DeviceKey::generate().unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
     let node_id = key.node_id();
-    let csr_pem = key
-        .csr_pem()
+    // On a hybrid network the device gets an ML-DSA-65 key as well.
+    let (key_pem, csr_pem, pq) = outsy_trust::hybrid::request(&key.to_pem(), b.pq_signer.is_some())
         .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
     let req = CtlReq::Enroll {
         invite: inv.id.clone(),
         csr_pem,
         proof: inv.prove(&b.tenant, &node_id),
+        pq,
     };
     match remote::call(b, control, server_name, &req) {
         CtlResp::Enrolled {
@@ -67,7 +68,7 @@ pub fn enroll(
                 .save_trust(b)
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             store
-                .save_identity(&key.to_pem(), &chain_pem, &node_id)
+                .save_identity(&key_pem, &chain_pem, &node_id)
                 .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
             match store.accept_policy(&signed) {
                 Ok(c) => println!(

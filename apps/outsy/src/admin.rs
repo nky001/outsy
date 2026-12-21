@@ -88,15 +88,17 @@ impl Admin {
         let held: Option<IssuerCredential> = std::fs::read_to_string(self.p("issuer.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
+        // A network that went hybrid needs an issuer with an ML-DSA key too.
+        let secrets = self.secrets();
         match held.filter(|i| {
-            outsy_trust::cert_days_left(&i.cert_pem)
-                .map(|d| d >= 90)
-                .unwrap_or(false)
+            i.is_hybrid() == secrets.pq_seed.is_some()
+                && outsy_trust::cert_days_left(&i.cert_pem)
+                    .map(|d| d >= 90)
+                    .unwrap_or(false)
         }) {
             Some(i) => i,
             None => {
-                let i = self
-                    .secrets()
+                let i = secrets
                     .issue_issuer(365)
                     .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
                 let s = serde_json::to_string_pretty(&i).unwrap_or_default();
@@ -185,6 +187,32 @@ pub fn network_add_pq(a: &Admin) {
     println!("ML-DSA-65 key added; new fingerprint {}", b.fingerprint());
     println!("sign and publish the policy to move nodes over; issue operator keys again");
     println!("leave the coordinator's trust.json as it is: it takes the key from that policy");
+    println!("run `outsy admin export-control` again so the coordinator issues hybrid (ECDSA + ML-DSA-65) device certificates; members move over at their next check");
+    println!("once every member has one, `outsy admin network require-hybrid` refuses classical certificates");
+}
+
+/// Require (or stop requiring) ML-DSA-65 device authentication, in the draft.
+pub fn network_require_hybrid(a: &Admin, off: bool) {
+    let mut p = a.draft();
+    if off {
+        p.min_profile = SecurityProfile::HybridStrict;
+        a.save_draft(&p);
+        println!(
+            "classical device certificates accepted again once this draft is signed and published"
+        );
+        return;
+    }
+    if a.secrets().pq_seed.is_none() {
+        fail(
+            Code::Invalid,
+            "this network has no ML-DSA-65 key: run `outsy network add-pq` first",
+        );
+    }
+    p.min_profile = SecurityProfile::HybridAuth;
+    a.save_draft(&p);
+    println!("once signed and published, every node refuses peers without an ML-DSA-65 key vouched for by the root, and drops sessions with them");
+    println!("members whose certificate is still classical are cut off until they renew: check `outsy status` on each first");
+    println!("coordinator and relay certificates must be hybrid too: reissue any made before `add-pq` with `outsy service issue`");
 }
 
 fn write_tenant(a: &Admin, json: &str, pass: &str) {
@@ -450,9 +478,28 @@ fn next_overlay(p: &Policy) -> (Ipv4Addr, Ipv6Addr) {
 
 /// Sign a device CSR offline: the node joins policy and receives its chain.
 #[allow(clippy::too_many_arguments)]
+/// Where `identity init --hybrid` puts the ML-DSA request for a CSR.
+pub fn pq_request_path(csr: &Path) -> PathBuf {
+    let mut name = csr.as_os_str().to_owned();
+    name.push(".pq");
+    PathBuf::from(name)
+}
+
+/// The ML-DSA request beside a CSR, if the device made one.
+pub fn read_pq_request(csr: &Path) -> Option<outsy_trust::hybrid::PqRequest> {
+    let path = pq_request_path(csr);
+    let text = std::fs::read_to_string(&path).ok()?;
+    Some(
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| fail(Code::Invalid, &format!("{}: {e}", path.display()))),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn node_issue(
     a: &Admin,
     csr_pem: &str,
+    pq: Option<&outsy_trust::hybrid::PqRequest>,
     name: &str,
     role: Role,
     site: Option<&str>,
@@ -474,8 +521,14 @@ pub fn node_issue(
         (Role::Roaming, None) => None,
     };
     let iss = a.issuer();
+    if p.min_profile.requires_pq_auth() && pq.is_none() {
+        fail(
+            Code::Invalid,
+            "this network requires hybrid certificates: run `outsy identity init --hybrid` on the device and bring its .pq file with the CSR",
+        );
+    }
     let chain_leaf = iss
-        .sign_csr(csr_pem, 90)
+        .sign_csr_hybrid(csr_pem, 90, pq)
         .unwrap_or_else(|e| fail(Code::Invalid, &format!("csr: {e}")));
     let der = outsy_trust::pem_to_der(&chain_leaf)
         .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));

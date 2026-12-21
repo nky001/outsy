@@ -202,9 +202,27 @@ struct Shared {
     /// Sessions [`Member::stream`] reuses, by node id.
     sessions: tokio::sync::Mutex<HashMap<String, (Arc<Session>, Route)>>,
     serving: AtomicBool,
+    /// Set while the policy requires ML-DSA device authentication.
+    pq_required: Arc<AtomicBool>,
 }
 
 impl Shared {
+    /// This member's identity, checking peers' ML-DSA keys when the network has one.
+    fn identity(&self) -> Result<Identity, MemberError> {
+        let (key_pem, chain_pem, _) = self.store.identity().map_err(state)?;
+        let identity = Identity::from_pem(&chain_pem, &key_pem).map_err(state)?;
+        Ok(identity.with_pq_trust(self.pq_trust()))
+    }
+
+    fn pq_trust(&self) -> Option<outsy_transport::PqTrust> {
+        let bundle = self.store.trust().ok()?;
+        outsy_transport::PqTrust::from_hex(bundle.pq_signer.as_deref()?, self.pq_required.clone())
+    }
+
+    fn hybrid_network(&self) -> bool {
+        self.store.trust().is_ok_and(|b| b.pq_signer.is_some())
+    }
+
     fn policy(&self) -> Arc<Compiled> {
         self.policy
             .read()
@@ -291,13 +309,23 @@ impl Member {
         let invite = InviteSecret::parse(&t.invite).map_err(state)?;
         let key = DeviceKey::generate().map_err(state)?;
         let node_id = key.node_id();
+        // On a hybrid network the device gets an ML-DSA key as well.
+        let (key_pem, csr_pem, pq) =
+            outsy_trust::hybrid::request(&key.to_pem(), t.trust.pq_signer.is_some())
+                .map_err(state)?;
         let request = CtlReq::Enroll {
             invite: invite.id.clone(),
-            csr_pem: key.csr_pem().map_err(state)?,
+            csr_pem,
             proof: invite.prove(&t.trust.tenant, &node_id),
+            pq,
         };
         let root = t.trust.root_der().map_err(state)?;
-        let cfg = enroll_client(&root, &Tuning::default()).map_err(coordinator)?;
+        let pq_trust =
+            t.trust.pq_signer.as_deref().and_then(|k| {
+                outsy_transport::PqTrust::from_hex(k, Arc::new(AtomicBool::new(false)))
+            });
+        let cfg = outsy_transport::enroll_client_pq(&root, pq_trust, &Tuning::default())
+            .map_err(coordinator)?;
         let addresses = resolve(t.control.iter()).await;
         let v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
         let bind: SocketAddr = if v6 {
@@ -328,7 +356,7 @@ impl Member {
         }
         store.save_trust(&t.trust).map_err(state)?;
         store
-            .save_identity(&key.to_pem(), &chain_pem, &node_id)
+            .save_identity(&key_pem, &chain_pem, &node_id)
             .map_err(state)?;
         store
             .accept_policy(&signed)
@@ -361,7 +389,17 @@ impl Member {
             .map_err(|e| state(format!("control.json: {e}")))
             .and_then(|s| serde_json::from_str(&s).map_err(state))?;
         let root = bundle.root_der().map_err(state)?;
-        let identity = Identity::from_pem(&chain_pem, &key_pem).map_err(state)?;
+        let pq_required = Arc::new(AtomicBool::new(
+            compiled.policy.min_profile.requires_pq_auth(),
+        ));
+        let identity = Identity::from_pem(&chain_pem, &key_pem)
+            .map_err(state)?
+            .with_pq_trust(
+                bundle
+                    .pq_signer
+                    .as_deref()
+                    .and_then(|k| outsy_transport::PqTrust::from_hex(k, pq_required.clone())),
+            );
         let handlers = Handlers::default();
         let (site, authorizer): (Option<PolicyAuthorizer>, Arc<dyn Authorizer>) = match cfg.offer {
             Offer::Nothing => (None, Arc::new(Served(handlers.clone()))),
@@ -392,6 +430,7 @@ impl Member {
             handlers,
             sessions: Default::default(),
             serving: AtomicBool::new(false),
+            pq_required,
         });
         let admit: outsy_transport::Admit = {
             let shared = shared.clone();
@@ -647,8 +686,7 @@ impl Member {
 async fn control_access(
     shared: &Shared,
 ) -> Result<(quinn::ClientConfig, Vec<SocketAddr>), MemberError> {
-    let (key_pem, chain_pem, _) = shared.store.identity().map_err(state)?;
-    let identity = Identity::from_pem(&chain_pem, &key_pem).map_err(state)?;
+    let identity = shared.identity()?;
     let cfg = service_client(
         &shared.root,
         Some(&identity),
@@ -798,8 +836,7 @@ async fn relay_connection(
     shared: &Shared,
     relay: &RelayAt,
 ) -> Result<quinn::Connection, MemberError> {
-    let (key_pem, chain_pem, _) = shared.store.identity().map_err(state)?;
-    let identity = Identity::from_pem(&chain_pem, &key_pem).map_err(state)?;
+    let identity = shared.identity()?;
     let cfg = service_client(
         &shared.root,
         Some(&identity),
@@ -861,6 +898,11 @@ fn install(node: &Node, shared: &Shared, signed: &outsy_trust::SignedPolicy) {
     }
     *shared.policy.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
     node.retain_peers(|id| next.is_member(id));
+    let pq_required = next.policy.min_profile.requires_pq_auth();
+    shared.pq_required.store(pq_required, Ordering::Relaxed);
+    if pq_required {
+        node.retain_hybrid_peers();
+    }
     let names = |a: &Compiled, b: &Compiled| {
         let mut v: Vec<String> = a
             .nodes
@@ -954,11 +996,11 @@ async fn follow_loop(node: Arc<Node>, shared: Arc<Shared>) {
 
 async fn renew(node: &Node, shared: &Shared) -> Result<u64, MemberError> {
     let (key_pem, _, _) = shared.store.identity().map_err(state)?;
-    let csr_pem = DeviceKey::from_pem(&key_pem)
-        .and_then(|k| k.csr_pem())
-        .map_err(state)?;
+    // A member enrolled before the network went hybrid gets its ML-DSA key here.
+    let (key_pem, csr_pem, pq) =
+        outsy_trust::hybrid::request(&key_pem, shared.hybrid_network()).map_err(state)?;
     let conn = control_connection(node, shared).await?;
-    let reply: CtlResp = ctl::call(&conn, &CtlReq::Renew { csr_pem })
+    let reply: CtlResp = ctl::call(&conn, &CtlReq::Renew { csr_pem, pq })
         .await
         .map_err(coordinator)?;
     conn.close(0u32.into(), b"done");
@@ -975,7 +1017,9 @@ async fn renew(node: &Node, shared: &Shared) -> Result<u64, MemberError> {
             "the coordinator returned a certificate for a different device".into(),
         ));
     }
-    let identity = Identity::from_pem(&chain_pem, &key_pem).map_err(state)?;
+    let identity = Identity::from_pem(&chain_pem, &key_pem)
+        .map_err(state)?
+        .with_pq_trust(shared.pq_trust());
     shared
         .store
         .save_identity(&key_pem, &chain_pem, &shared.node_id)
@@ -998,8 +1042,12 @@ async fn renew_loop(node: Arc<Node>, shared: Arc<Shared>, before_days: i64, ever
             .store
             .identity()
             .ok()
-            .and_then(|(_, chain, _)| outsy_trust::cert_days_left(&chain).ok())
-            .is_some_and(|days| days < before_days);
+            .and_then(|(_, chain, _)| {
+                let migrate =
+                    shared.hybrid_network() && !outsy_trust::hybrid::chain_is_hybrid(&chain);
+                Some(migrate || outsy_trust::cert_days_left(&chain).ok()? < before_days)
+            })
+            .unwrap_or(false);
         if !due {
             continue;
         }

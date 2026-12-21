@@ -9,6 +9,7 @@
 //! 3. **Tunnel key agreement**: TLS 1.3 X25519MLKEM768 in `outsy-transport`.
 //!    Nothing here touches it.
 
+pub mod hybrid;
 mod operator;
 mod pq;
 mod token;
@@ -353,10 +354,21 @@ impl TenantSecrets {
         let (nb, na) = validity(valid_days);
         p.not_before = nb;
         p.not_after = na;
+        let issuer_seed = self.pq_seed.map(|_| random_bytes::<32>());
+        if let (Some(root_seed), Some(seed)) = (&self.pq_seed, &issuer_seed) {
+            p.custom_extensions.push(hybrid::extension(
+                hybrid::Kind::Issuer,
+                root_seed,
+                &key.subject_public_key_info(),
+                &hybrid::public_key(seed)?,
+                na.unix_timestamp(),
+            )?);
+        }
         let cert = p.signed_by(&key, &root).map_err(cert_err)?;
         Ok(IssuerCredential {
             cert_pem: cert.pem(),
             key_pem: key.serialize_pem(),
+            pq_seed: issuer_seed.map(hex::encode),
         })
     }
 
@@ -407,9 +419,12 @@ fn dn(cn: &str) -> DistinguishedName {
 
 fn validity(days: i64) -> (time::OffsetDateTime, time::OffsetDateTime) {
     let now = time::OffsetDateTime::now_utc();
+    // Whole seconds: certificates carry no more, and hybrid vouchers sign the
+    // expiry exactly as the certificate states it.
+    let whole = |t: time::OffsetDateTime| t.replace_nanosecond(0).unwrap_or(t);
     (
-        now - time::Duration::hours(1),
-        now + time::Duration::days(days),
+        whole(now - time::Duration::hours(1)),
+        whole(now + time::Duration::days(days)),
     )
 }
 
@@ -419,6 +434,9 @@ fn validity(days: i64) -> (time::OffsetDateTime, time::OffsetDateTime) {
 pub struct IssuerCredential {
     pub cert_pem: String,
     pub key_pem: String,
+    /// Hex ML-DSA-65 seed of a hybrid issuer; its key is in `cert_pem`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_seed: Option<String>,
 }
 
 /// A device's private identity. The key never leaves the device; enrollment
@@ -438,9 +456,11 @@ impl DeviceKey {
             key: KeyPair::generate().map_err(cert_err)?,
         })
     }
+    /// Reads the classical key; an ML-DSA seed block beside it is skipped.
     pub fn from_pem(pem: &str) -> Result<Self> {
+        let (classical, _) = hybrid::split_key_pem(pem)?;
         Ok(Self {
-            key: KeyPair::from_pem(pem).map_err(cert_err)?,
+            key: KeyPair::from_pem(&classical).map_err(cert_err)?,
         })
     }
     pub fn to_pem(&self) -> String {
@@ -468,6 +488,23 @@ pub fn node_san(node_id: &str) -> String {
 }
 
 impl IssuerCredential {
+    fn pq(&self) -> Result<Option<[u8; 32]>> {
+        self.pq_seed
+            .as_deref()
+            .map(|h| {
+                hex::decode(h)
+                    .ok()
+                    .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                    .ok_or_else(|| TrustError::Encoding("issuer ML-DSA seed".into()))
+            })
+            .transpose()
+    }
+
+    /// Whether certificates from this issuer carry ML-DSA keys.
+    pub fn is_hybrid(&self) -> bool {
+        self.pq_seed.is_some()
+    }
+
     fn issuer(&self) -> Result<Issuer<'static, KeyPair>> {
         let key = KeyPair::from_pem(&self.key_pem).map_err(cert_err)?;
         Issuer::from_ca_cert_pem(&self.cert_pem, key).map_err(cert_err)
@@ -477,6 +514,18 @@ impl IssuerCredential {
     /// the SAN in the CSR is ignored and replaced, so a device cannot request
     /// another node's name.
     pub fn sign_csr(&self, csr_pem: &str, valid_days: i64) -> Result<String> {
+        self.sign_csr_hybrid(csr_pem, valid_days, None)
+    }
+
+    /// Like [`sign_csr`](Self::sign_csr). When this issuer is hybrid and the
+    /// device proved it holds an ML-DSA key, the certificate carries that key.
+    pub fn sign_csr_hybrid(
+        &self,
+        csr_pem: &str,
+        valid_days: i64,
+        pq: Option<&hybrid::PqRequest>,
+    ) -> Result<String> {
+        let device_key = pq.map(|r| r.checked(csr_pem)).transpose()?;
         let mut csr = CertificateSigningRequestParams::from_pem(csr_pem).map_err(cert_err)?;
         let id = node_id_from_spki(&csr.public_key.subject_public_key_info());
         csr.params.subject_alt_names = vec![rcgen::SanType::DnsName(
@@ -492,6 +541,15 @@ impl IssuerCredential {
         let (nb, na) = validity(valid_days);
         csr.params.not_before = nb;
         csr.params.not_after = na;
+        if let (Some(seed), Some(k)) = (self.pq()?, device_key) {
+            csr.params.custom_extensions.push(hybrid::extension(
+                hybrid::Kind::Leaf,
+                &seed,
+                &csr.public_key.subject_public_key_info(),
+                &k,
+                na.unix_timestamp(),
+            )?);
+        }
         let cert = csr.signed_by(&self.issuer()?).map_err(cert_err)?;
         Ok(cert.pem())
     }
@@ -515,8 +573,20 @@ impl IssuerCredential {
         let (nb, na) = validity(valid_days);
         p.not_before = nb;
         p.not_after = na;
+        let mut key_pem = key.serialize_pem();
+        if let Some(issuer_seed) = self.pq()? {
+            let seed = random_bytes::<32>();
+            p.custom_extensions.push(hybrid::extension(
+                hybrid::Kind::Leaf,
+                &issuer_seed,
+                &key.subject_public_key_info(),
+                &hybrid::public_key(&seed)?,
+                na.unix_timestamp(),
+            )?);
+            key_pem.push_str(&hybrid::seed_pem(&seed));
+        }
         let cert = p.signed_by(&key, &self.issuer()?).map_err(cert_err)?;
-        Ok((cert.pem(), key.serialize_pem()))
+        Ok((cert.pem(), key_pem))
     }
 }
 

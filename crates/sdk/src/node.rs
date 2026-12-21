@@ -164,6 +164,20 @@ impl Node {
         });
     }
 
+    /// End every session whose peer did not authenticate with ML-DSA too.
+    pub fn retain_hybrid_peers(&self) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(_, conn)| {
+            let kept = conn.close_reason().is_none()
+                && outsy_transport::peer_certificate(conn)
+                    .is_some_and(|d| outsy_transport::hybrid::is_hybrid(&d));
+            if !kept {
+                conn.close(REVOKED.into(), b"hybrid required");
+            }
+            kept
+        });
+    }
+
     /// Live sessions: peer id, round-trip time, bytes sent and received.
     pub fn peer_stats(&self) -> Vec<(String, std::time::Duration, u64, u64)> {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());

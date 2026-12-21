@@ -141,6 +141,8 @@ Start two `outsy-control` processes with the same `--state` directory and certif
 
 `outsy network init --hybrid` adds an ML-DSA-65 key beside Ed25519: policies and operator certificates then need both signatures, and a node that has seen the second key never goes back to one. An existing network moves over with `outsy network add-pq`, then sign and publish; leave the coordinator's `trust.json` as it is, and it takes the new key from that policy.
 
+Device certificates on a hybrid network carry an ML-DSA-65 key as well, and every handshake is signed with both keys. After `add-pq`, run `outsy network export-control` again and copy only `issuer.json` to the coordinator, then reissue its certificate with `outsy service issue`. Members get the second key at their next certificate check. Once `outsy status` shows every peer as hybrid, `outsy network require-hybrid` (then sign and publish) makes nodes refuse classical certificates. The handshake uses a signature scheme from the range TLS keeps for private use, so only Outsy talks to Outsy this way.
+
 The device key can be sealed to the machine with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
 
 Release files carry a Sigstore attestation: `gh attestation verify outsy_0.3.0_amd64.deb --repo nky001/outsy`.
@@ -168,7 +170,7 @@ Four TCP streams for six seconds between isolated networks on one laptop. This c
 - Two coordinators share one directory. Metrics endpoints have no authentication, so keep them on loopback. The request limits were tested against a flood from one address, not a distributed one.
 - A device key sealed with `systemd-creds` is decrypted into memory; it is not used inside the TPM, and enrolling writes it to disk before you seal it.
 - Nodes run on Linux. On Windows you get the command line, or a node inside WSL2. There are no macOS or phone apps.
-- Hybrid signatures cover policies and operator certificates. Device certificates and TLS authentication are still classical; key agreement is post-quantum.
+- Hybrid signatures cover policies, operator certificates and, not yet released, device certificates and the handshake. Service certificates issued before `add-pq` stay classical until you reissue them. The ML-DSA seed is a file beside the device key, and is not sealed with `systemd-creds` yet.
 - There is no apt repository yet, and the Rust API may change before 1.0.
 - There has been no independent security audit. Report problems as described in [SECURITY.md](SECURITY.md).
 

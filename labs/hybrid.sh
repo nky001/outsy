@@ -99,4 +99,45 @@ resign
 expect clk-01-the-difference-is-named "2 hours ahead of the server" bash -c \
   "ip netns exec $NS1 faketime -f +2h $BIN/member join $LAB/hyb-fast <$LAB/hyb-fast.token 2>&1"
 
+echo "== ECDSA + ML-DSA-65 device certificates"
+# A new issuer with its own ML-DSA key, vouched for by the root's; the
+# coordinator keeps its trust file.
+mkdir -p "$LAB/hyb-export"
+admin network export-control --out "$LAB/hyb-export" >/dev/null || exit 2
+install -m 600 "$LAB/hyb-export/issuer.json" "$CTL/issuer.json"
+admin service issue --name control.outsy.internal --out "$CTL" >/dev/null || exit 2
+ctl_start
+pq_ext() { openssl crl2pkcs7 -nocrl -certfile "$1" | openssl pkcs7 -print_certs -noout -text | grep -c "2.25.998978253574842796" | sed "s/^/ml-dsa-keys=/"; }
+expect hyb-11-coordinator-certificate-carries-an-ml-dsa-key "ml-dsa-keys=2" pq_ext "$CTL/chain.pem"
+admin policy pull --from "$CTL/current.json" >/dev/null
+admin invite create --name pq --token --control $CIP:7444 --out "$LAB/hyb-pq.token" 2>/dev/null || exit 2
+resign
+expect hyb-12-member-joins-with-a-hybrid-certificate "joined as n-" join hyb-pq "$LAB/hyb-pq.token"
+expect hyb-13-leaf-and-issuer-carry-ml-dsa-keys "ml-dsa-keys=2" pq_ext "$LAB/hyb-pq/identity/chain.pem"
+expect hyb-14-ml-dsa-seed-kept-apart-from-the-key "OUTSY ML-DSA-65 SEED" cat "$LAB/hyb-pq/identity/pq.pem"
+expect_not hyb-15-classical-key-file-has-no-seed "ML-DSA" cat "$LAB/hyb-pq/identity/key.pem"
+# A member from before: it asks for an ML-DSA key at its next check.
+( exec ip netns exec $NS1 env CHECK_SECS=1 "$BIN/member" listen "$LAB/hyb-old" 127.0.0.1:0 >"$LAB/hyb-old-listen.log" 2>&1 ) &
+OLDPID=$!; PIDS+=($OLDPID)
+expect hyb-16-older-member-moves-to-a-hybrid-certificate "identity renewed" said "$LAB/hyb-old-listen.log" "identity renewed" 20
+kill $OLDPID 2>/dev/null; wait $OLDPID 2>/dev/null
+expect hyb-17-its-chain-now-carries-ml-dsa-keys "ml-dsa-keys=2" pq_ext "$LAB/hyb-old/identity/chain.pem"
+
+echo "== hybrid authentication required"
+admin policy pull --from "$CTL/current.json" >/dev/null
+expect hyb-18-require-hybrid "refuses peers without an ML-DSA-65 key" admin network require-hybrid
+resign
+( exec ip netns exec $NS1 "$BIN/member" serve "$LAB/hyb-pq" >"$LAB/hyb-pq-serve.log" 2>&1 ) &
+PIDS+=($!)
+said "$LAB/hyb-pq-serve.log" serving 10 >/dev/null
+sleep 2
+expect hyb-19-hybrid-members-still-talk "old said hello" timeout 40 ip netns exec $NS1 "$BIN/member" call "$LAB/hyb-old" pq hello
+expect_not hyb-20-a-classical-member-is-refused "said hello" timeout 20 ip netns exec $NS1 "$BIN/member" call "$LAB/hyb-new" pq hello
+state hyb-offline identity init --csr-out "$LAB/hyb-offline.csr" >/dev/null 2>&1
+expect hyb-21-no-classical-certificate-is-issued "requires hybrid certificates" admin node issue --csr "$LAB/hyb-offline.csr" --name offline --out "$LAB/hyb-offline.chain"
+rm -rf "$LAB/hyb-offline"
+state hyb-offline identity init --hybrid --csr-out "$LAB/hyb-offline.csr" >/dev/null 2>&1
+admin node issue --csr "$LAB/hyb-offline.csr" --name offline --out "$LAB/hyb-offline.chain" >/dev/null 2>&1
+expect hyb-22-a-hybrid-request-is-issued "ml-dsa-keys=2" pq_ext "$LAB/hyb-offline.chain"
+
 summary

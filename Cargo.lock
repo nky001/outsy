@@ -1032,7 +1032,9 @@ dependencies = [
 name = "outsy-transport"
 version = "0.3.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
+ "hex",
  "outsy-model",
  "outsy-trust",
  "quinn",

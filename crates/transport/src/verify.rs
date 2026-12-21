@@ -1,6 +1,7 @@
 //! Certificate verification: chain to the tenant root (webpki) plus an
 //! admission callback evaluated against the *current* policy.
 
+use crate::hybrid::{self, PqTrust, HYBRID_SCHEME};
 use crate::TransportError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -23,6 +24,7 @@ fn tls(e: impl std::fmt::Display) -> TransportError {
 struct PeerServerVerifier {
     inner: Arc<WebPkiServerVerifier>,
     admit: Option<AdmitDbg>,
+    pq: Option<PqTrust>,
 }
 
 #[derive(Clone)]
@@ -37,6 +39,7 @@ pub fn server_verifier(
     roots: Arc<RootCertStore>,
     prov: Arc<CryptoProvider>,
     admit: Admit,
+    pq: Option<PqTrust>,
 ) -> Result<Arc<dyn ServerCertVerifier>, TransportError> {
     let inner = WebPkiServerVerifier::builder_with_provider(roots, prov)
         .build()
@@ -44,6 +47,7 @@ pub fn server_verifier(
     Ok(Arc::new(PeerServerVerifier {
         inner,
         admit: Some(AdmitDbg(admit)),
+        pq,
     }))
 }
 
@@ -51,11 +55,16 @@ pub fn server_verifier(
 pub fn service_verifier(
     roots: Arc<RootCertStore>,
     prov: Arc<CryptoProvider>,
+    pq: Option<PqTrust>,
 ) -> Result<Arc<dyn ServerCertVerifier>, TransportError> {
     let inner = WebPkiServerVerifier::builder_with_provider(roots, prov)
         .build()
         .map_err(tls)?;
-    Ok(Arc::new(PeerServerVerifier { inner, admit: None }))
+    Ok(Arc::new(PeerServerVerifier {
+        inner,
+        admit: None,
+        pq,
+    }))
 }
 
 impl ServerCertVerifier for PeerServerVerifier {
@@ -70,6 +79,10 @@ impl ServerCertVerifier for PeerServerVerifier {
         let ok =
             self.inner
                 .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        if let Some(pq) = &self.pq {
+            let chain: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+            hybrid::check_certificate(pq, end_entity.as_ref(), &chain)?;
+        }
         // A node certificate must also pass admission; a service certificate
         // (coordinator, relay) is identified by the name the caller dialed.
         if let (Some(admit), Ok(id)) = (
@@ -94,10 +107,12 @@ impl ServerCertVerifier for PeerServerVerifier {
         c: &CertificateDer<'_>,
         d: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls13_signature(m, c, d)
+        signature(self.pq.as_ref(), m, c, d, |m, c, d| {
+            self.inner.verify_tls13_signature(m, c, d)
+        })
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        schemes(self.pq.as_ref(), self.inner.supported_verify_schemes())
     }
 }
 
@@ -105,12 +120,14 @@ impl ServerCertVerifier for PeerServerVerifier {
 struct PeerClientVerifier {
     inner: Arc<dyn ClientCertVerifier>,
     admit: AdmitDbg,
+    pq: Option<PqTrust>,
 }
 
 pub fn client_verifier(
     roots: Arc<RootCertStore>,
     prov: Arc<CryptoProvider>,
     admit: Admit,
+    pq: Option<PqTrust>,
 ) -> Result<Arc<dyn ClientCertVerifier>, TransportError> {
     // Anonymous clients are allowed at the TLS layer so the coordinator can
     // serve enrollment; every service decides per request whether it needs a
@@ -122,6 +139,7 @@ pub fn client_verifier(
     Ok(Arc::new(PeerClientVerifier {
         inner,
         admit: AdmitDbg(admit),
+        pq,
     }))
 }
 
@@ -138,6 +156,10 @@ impl ClientCertVerifier for PeerClientVerifier {
         let ok = self
             .inner
             .verify_client_cert(end_entity, intermediates, now)?;
+        if let Some(pq) = &self.pq {
+            let chain: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+            hybrid::check_certificate(pq, end_entity.as_ref(), &chain)?;
+        }
         let id = outsy_trust::node_id_from_cert(end_entity.as_ref())
             .map_err(|e| Error::General(e.to_string()))?;
         (self.admit.0)(&id).map_err(|r| Error::General(format!("peer {id} refused: {r}")))?;
@@ -157,15 +179,52 @@ impl ClientCertVerifier for PeerClientVerifier {
         c: &CertificateDer<'_>,
         d: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls13_signature(m, c, d)
+        signature(self.pq.as_ref(), m, c, d, |m, c, d| {
+            self.inner.verify_tls13_signature(m, c, d)
+        })
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        schemes(self.pq.as_ref(), self.inner.supported_verify_schemes())
     }
     fn offer_client_auth(&self) -> bool {
         true
     }
     fn client_auth_mandatory(&self) -> bool {
         false
+    }
+}
+
+/// A hybrid certificate must sign with both keys; anything else is checked
+/// classically by `inner`.
+fn signature(
+    pq: Option<&PqTrust>,
+    m: &[u8],
+    c: &CertificateDer<'_>,
+    d: &DigitallySignedStruct,
+    inner: impl FnOnce(
+        &[u8],
+        &CertificateDer<'_>,
+        &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error>,
+) -> Result<HandshakeSignatureValid, Error> {
+    if d.scheme == HYBRID_SCHEME {
+        if pq.is_none() {
+            return Err(Error::General("hybrid signature was not offered".into()));
+        }
+        hybrid::verify_signature(c.as_ref(), m, d.signature())?;
+        return Ok(HandshakeSignatureValid::assertion());
+    }
+    if pq.is_some() && hybrid::is_hybrid(c.as_ref()) {
+        return Err(Error::General(
+            "a certificate with an ML-DSA key signed with its classical key alone".into(),
+        ));
+    }
+    inner(m, c, d)
+}
+
+fn schemes(pq: Option<&PqTrust>, classical: Vec<SignatureScheme>) -> Vec<SignatureScheme> {
+    match pq {
+        Some(_) => std::iter::once(HYBRID_SCHEME).chain(classical).collect(),
+        None => classical,
     }
 }

@@ -170,7 +170,13 @@ fn peer_status(sh: &Shared) -> Vec<PeerStatus> {
             },
             remote: pc.conn.remote_address().to_string(),
             kx_group: KX_GROUP.into(),
-            auth_profile: AUTH_PROFILE.into(),
+            auth_profile: if outsy_transport::peer_certificate(&pc.conn)
+                .is_some_and(|d| outsy_transport::hybrid::is_hybrid(&d))
+            {
+                HYBRID_AUTH_PROFILE.into()
+            } else {
+                AUTH_PROFILE.into()
+            },
             rtt_ms: pc.conn.rtt().as_secs_f64() * 1e3,
             max_inner_packet: max,
             ipv6: if max >= 1280 {
@@ -295,7 +301,19 @@ async fn status(sh: &Arc<Shared>) -> Status {
         kx_group: KX_GROUP.into(),
         kx_hybrid_handshakes: kx.hybrid_completed,
         kx_other_handshakes: kx.other_completed,
-        auth_profile: AUTH_PROFILE.into(),
+        auth_profile: {
+            let mine = match sh.store.identity() {
+                Ok((_, chain, _)) if outsy_trust::hybrid::chain_is_hybrid(&chain) => {
+                    HYBRID_AUTH_PROFILE
+                }
+                _ => AUTH_PROFILE,
+            };
+            if sh.pq_required.load(std::sync::atomic::Ordering::Relaxed) {
+                format!("{mine}; peers must be hybrid")
+            } else {
+                mine.to_string()
+            }
+        },
         resolver: resolver_status(sh, &c.policy.dns_suffix),
         overlay_v4: me.map(|n| n.overlay_v4.to_string()).unwrap_or_default(),
         peers: peer_status(sh),

@@ -310,11 +310,20 @@ fn enroll_here(th: &Theme, ct: &ColorfulTheme, a: &Admin, paths: &Paths) -> R<()
         .collect();
     let key = outsy_trust::DeviceKey::generate()
         .unwrap_or_else(|e| crate::fail(Code::Invalid, &e.to_string()));
-    let csr = key
-        .csr_pem()
+    let hybrid = a.secrets().pq_seed.is_some();
+    let (key_pem, csr, pq) = outsy_trust::hybrid::request(&key.to_pem(), hybrid)
         .unwrap_or_else(|e| crate::fail(Code::Invalid, &e.to_string()));
     let chain: PathBuf = paths.state.join("identity/chain.issued.pem");
-    admin::node_issue(a, &csr, &name, role, site.as_deref(), groups, Some(&chain));
+    admin::node_issue(
+        a,
+        &csr,
+        pq.as_ref(),
+        &name,
+        role,
+        site.as_deref(),
+        groups,
+        Some(&chain),
+    );
     let chain_pem = std::fs::read_to_string(&chain)
         .unwrap_or_else(|e| crate::fail(Code::Invalid, &e.to_string()));
     let leaf = outsy_trust::pem_to_der(&chain_pem)
@@ -325,7 +334,7 @@ fn enroll_here(th: &Theme, ct: &ColorfulTheme, a: &Admin, paths: &Paths) -> R<()
         .save_trust(&a.secrets().bundle())
         .unwrap_or_else(|e| crate::fail(Code::Invalid, &e.to_string()));
     store
-        .save_identity(&key.to_pem(), &chain_pem, &id)
+        .save_identity(&key_pem, &chain_pem, &id)
         .unwrap_or_else(|e| crate::fail(Code::Invalid, &e.to_string()));
     let _ = std::fs::remove_file(&chain);
     println!(

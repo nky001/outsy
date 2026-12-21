@@ -12,6 +12,7 @@
 
 pub mod cc;
 pub mod ctl;
+pub mod hybrid;
 pub mod kx;
 pub mod lowlat;
 pub mod metrics;
@@ -24,6 +25,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use hybrid::{PqTrust, HYBRID_SCHEME};
 pub use kx::{kx_stats, KxStats};
 pub use verify::Admit;
 
@@ -49,6 +51,11 @@ pub const FRAME_PONG: u8 = 2;
 pub struct Identity {
     pub chain: Vec<CertificateDer<'static>>,
     pub key_pkcs8: Vec<u8>,
+    /// ML-DSA-65 seed whose key the leaf certificate carries: the handshake
+    /// is then signed with both keys.
+    pub pq_seed: Option<[u8; 32]>,
+    /// How to check peers' ML-DSA keys. Without it only classical checks run.
+    pub pq_trust: Option<PqTrust>,
 }
 
 impl Identity {
@@ -59,12 +66,49 @@ impl Identity {
             .into_iter()
             .map(CertificateDer::from)
             .collect();
-        let key = outsy_trust::DeviceKey::from_pem(key_pem)
-            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let tls = |e: outsy_trust::TrustError| TransportError::Tls(e.to_string());
+        let key = outsy_trust::DeviceKey::from_pem(key_pem).map_err(tls)?;
+        let (_, seed) = outsy_trust::hybrid::split_key_pem(key_pem).map_err(tls)?;
         Ok(Self {
             chain,
             key_pkcs8: key.pkcs8_der(),
+            pq_seed: seed,
+            pq_trust: None,
         })
+    }
+
+    /// Check peers' ML-DSA keys against this root key.
+    pub fn with_pq_trust(mut self, trust: Option<PqTrust>) -> Self {
+        self.pq_trust = trust;
+        self
+    }
+
+    /// Whether this identity signs handshakes with both keys.
+    pub fn is_hybrid(&self) -> bool {
+        match (&self.pq_seed, self.chain.first()) {
+            (Some(seed), Some(leaf)) => hybrid::leaf_matches(leaf.as_ref(), seed),
+            _ => false,
+        }
+    }
+
+    /// The handshake key: classical, or classical with ML-DSA.
+    fn signer(
+        &self,
+        prov: &rustls::crypto::CryptoProvider,
+    ) -> Result<Arc<rustls::sign::CertifiedKey>, TransportError> {
+        let der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key_pkcs8.clone()));
+        let classical = prov
+            .key_provider
+            .load_private_key(der)
+            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let key: Arc<dyn rustls::sign::SigningKey> = match self.pq_seed {
+            Some(seed) if self.is_hybrid() => Arc::new(hybrid::HybridKey::new(classical, seed)),
+            _ => classical,
+        };
+        Ok(Arc::new(rustls::sign::CertifiedKey::new(
+            self.chain.clone(),
+            key,
+        )))
     }
 }
 
@@ -213,29 +257,30 @@ pub fn tls_pair_for(
         .add(CertificateDer::from(roots_der.to_vec()))
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     let roots = Arc::new(roots);
-    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(id.key_pkcs8.clone()));
+    let certified = id.signer(&prov)?;
     let versions = &[&rustls::version::TLS13];
+    let pq = id.pq_trust.clone();
 
-    let cv = verify::client_verifier(roots.clone(), prov.clone(), admit.clone())?;
+    let cv = verify::client_verifier(roots.clone(), prov.clone(), admit.clone(), pq.clone())?;
     let mut sc = rustls::ServerConfig::builder_with_provider(prov.clone())
         .with_protocol_versions(versions)
         .map_err(|e| TransportError::Tls(e.to_string()))?
         .with_client_cert_verifier(cv)
-        .with_single_cert(id.chain.clone(), key.clone_key())
-        .map_err(|e| TransportError::Tls(e.to_string()))?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            certified.clone(),
+        )));
     sc.alpn_protocols = server_alpns.iter().map(|a| a.to_vec()).collect();
     sc.max_early_data_size = 0;
     sc.send_tls13_tickets = 0;
     sc.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 
-    let sv = verify::server_verifier(roots, prov.clone(), admit)?;
+    let sv = verify::server_verifier(roots, prov.clone(), admit, pq)?;
     let mut cc = rustls::ClientConfig::builder_with_provider(prov)
         .with_protocol_versions(versions)
         .map_err(|e| TransportError::Tls(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(sv)
-        .with_client_auth_cert(id.chain.clone(), key)
-        .map_err(|e| TransportError::Tls(e.to_string()))?;
+        .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
     cc.alpn_protocols = vec![client_alpn.to_vec()];
     cc.enable_early_data = false;
     cc.resumption = rustls::client::Resumption::disabled();
@@ -259,12 +304,21 @@ pub fn enroll_client(
     roots_der: &[u8],
     tuning: &Tuning,
 ) -> Result<quinn::ClientConfig, TransportError> {
+    enroll_client_pq(roots_der, None, tuning)
+}
+
+/// Like [`enroll_client`], also checking the coordinator's ML-DSA key.
+pub fn enroll_client_pq(
+    roots_der: &[u8],
+    pq: Option<PqTrust>,
+    tuning: &Tuning,
+) -> Result<quinn::ClientConfig, TransportError> {
     let prov = provider(true);
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(roots_der.to_vec()))
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    let sv = verify::service_verifier(Arc::new(roots), prov.clone())?;
+    let sv = verify::service_verifier(Arc::new(roots), prov.clone(), pq)?;
     let mut cc = rustls::ClientConfig::builder_with_provider(prov)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?
@@ -296,18 +350,17 @@ pub fn service_client(
     roots
         .add(CertificateDer::from(roots_der.to_vec()))
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    let sv = verify::service_verifier(Arc::new(roots), prov.clone())?;
-    let b = rustls::ClientConfig::builder_with_provider(prov)
+    let pq = id.and_then(|i| i.pq_trust.clone());
+    let sv = verify::service_verifier(Arc::new(roots), prov.clone(), pq)?;
+    let b = rustls::ClientConfig::builder_with_provider(prov.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(sv);
     let mut cc = match id {
-        Some(id) => {
-            let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(id.key_pkcs8.clone()));
-            b.with_client_auth_cert(id.chain.clone(), key)
-                .map_err(|e| TransportError::Tls(e.to_string()))?
-        }
+        Some(id) => b.with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            id.signer(&prov)?,
+        ))),
         None => b.with_no_client_auth(),
     };
     cc.alpn_protocols = vec![alpn.to_vec()];
@@ -380,11 +433,24 @@ pub fn reload_server_certificate(
     admit: Admit,
     served: &mut String,
 ) -> Result<bool, TransportError> {
+    reload_server_certificate_pq(ep, cert, key, root_der, admit, None, served)
+}
+
+/// `reload_server_certificate`, checking peers' ML-DSA keys with `pq`.
+pub fn reload_server_certificate_pq(
+    ep: &quinn::Endpoint,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    root_der: &[u8],
+    admit: Admit,
+    pq: Option<PqTrust>,
+    served: &mut String,
+) -> Result<bool, TransportError> {
     let chain = std::fs::read_to_string(cert)?;
     if chain == *served {
         return Ok(false);
     }
-    let id = Identity::from_pem(&chain, &std::fs::read_to_string(key)?)?;
+    let id = Identity::from_pem(&chain, &std::fs::read_to_string(key)?)?.with_pq_trust(pq);
     let tls = tls_pair(root_der, &id, admit, &Tuning::default(), None)?;
     ep.set_server_config(Some(tls.server));
     *served = chain;

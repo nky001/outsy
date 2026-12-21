@@ -119,8 +119,16 @@ async fn run(paths: Paths) -> Result<(), (i32, String)> {
         format!("node {node_id} is not a member of the current policy"),
     ))?;
 
+    let pq_required = Arc::new(AtomicBool::new(
+        compiled.policy.min_profile.requires_pq_auth(),
+    ));
+    let pq_trust = bundle
+        .pq_signer
+        .as_deref()
+        .and_then(|k| outsy_transport::PqTrust::from_hex(k, pq_required.clone()));
     let id = outsy_transport::Identity::from_pem(&chain_pem, &key_pem)
-        .map_err(|e| (17, e.to_string()))?;
+        .map_err(|e| (17, e.to_string()))?
+        .with_pq_trust(pq_trust);
     let root = bundle.root_der().map_err(|e| (17, e.to_string()))?;
     let (server_config, clients) = identity::build(
         engine.clone(),
@@ -179,6 +187,7 @@ async fn run(paths: Paths) -> Result<(), (i32, String)> {
         relay_port: std::sync::atomic::AtomicU16::new(0),
         control_state: Mutex::new(String::new()),
         ipc_gid,
+        pq_required,
     });
     *sh.signed.lock().unwrap_or_else(|e| e.into_inner()) = sh.store.load_signed();
 

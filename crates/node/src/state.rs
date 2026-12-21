@@ -193,20 +193,48 @@ impl Store {
         chain_pem: &str,
         node_id: &str,
     ) -> Result<(), StateError> {
-        // A key handed over by the service manager stays off the disk.
-        if credential_key().is_none_or(|k| k.trim() != key_pem.trim()) {
-            self.write("identity/key.pem", key_pem.as_bytes(), true)?;
+        // The ML-DSA seed lives in its own file, so a classical key handed
+        // over by the service manager still stays off the disk.
+        let (classical, seed) = outsy_trust::hybrid::split_key_pem(key_pem)
+            .map_err(|e| StateError::Io("identity/key.pem".into(), e.to_string()))?;
+        if credential_key().is_none_or(|k| {
+            outsy_trust::hybrid::split_key_pem(&k)
+                .map(|(c, _)| c.trim().to_string())
+                .unwrap_or(k)
+                .trim()
+                != classical.trim()
+        }) {
+            self.write("identity/key.pem", classical.as_bytes(), true)?;
+        }
+        match seed {
+            Some(seed) => self.write(
+                "identity/pq.pem",
+                outsy_trust::hybrid::seed_pem(&seed).as_bytes(),
+                true,
+            )?,
+            None => match std::fs::remove_file(self.p("identity/pq.pem")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(StateError::Io("identity/pq.pem".into(), e.to_string()))
+                }
+                _ => {}
+            },
         }
         self.write("identity/chain.pem", chain_pem.as_bytes(), false)?;
         self.write("identity/node_id", node_id.as_bytes(), false)
     }
 
     pub fn identity(&self) -> Result<(String, String, String), StateError> {
+        let mut key = match credential_key() {
+            Some(key) => key,
+            None => self.read("identity/key.pem")?,
+        };
+        if !key.contains(outsy_trust::hybrid::SEED_PEM_LABEL) {
+            if let Ok(seed) = self.read("identity/pq.pem") {
+                key = format!("{}\n{}", key.trim_end(), seed);
+            }
+        }
         Ok((
-            match credential_key() {
-                Some(key) => key,
-                None => self.read("identity/key.pem")?,
-            },
+            key,
             self.read("identity/chain.pem")?,
             self.read("identity/node_id")?.trim().to_string(),
         ))
