@@ -12,6 +12,8 @@ mkdir -p "$LAB"; : >"$RESULTS"
 rm -rf "$LAB"/d[1-4] "$LAB"/x[1-9] "$LAB"/x[1-9]r "$LAB"/ctl "$LAB"/rly "$LAB"/*.invite
 
 CIP=10.77.0.5
+# Relayed sessions look for a direct path this often.
+export OUTSY_PATH_CHECK_SECS=2
 CTL=$LAB/ctl
 RLY=$LAB/rly
 
@@ -185,6 +187,32 @@ expect rly-06-flow-fails-while-relay-down "refused" no_fetch l "$AW" 8
 expect rly-07-explain-names-path "path" explain_path
 relay_start
 expect rly-08-recovers-when-relay-returns "FIXTURE=workshop" wait_fetch l "$AW" FIXTURE=workshop 60
+
+echo "== a relayed session moves to the direct path once it opens"
+# A TCP connection opened over the relay, still in use after the move: it
+# sends its upload only once the path has changed.
+rm -f "$LAB/moved"
+nsx os-l python3 - "$AW" "$LAB/moved" >"$LAB/held.out" 2>&1 <<'PY' &
+import os, socket, sys, time
+s = socket.create_connection((sys.argv[1], 9100), timeout=5)
+s.settimeout(15)
+print(s.recv(200).decode().strip(), flush=True)
+for _ in range(150):
+    if os.path.exists(sys.argv[2]):
+        break
+    time.sleep(0.1)
+s.sendall(b"x" * 200000)
+print(s.recv(200).decode().strip(), flush=True)
+PY
+HELD=$!
+sleep 1
+unblock_direct
+expect rly-mv-01-moves-to-direct-without-a-restart "direct" path_is gw-workshop direct 15
+touch "$LAB/moved"
+wait $HELD
+expect rly-mv-02-connection-open-across-the-move "GOT 200000" cat "$LAB/held.out"
+expect rly-mv-03-move-is-logged "moved from the relay to a direct path" cat "$LAB/l/daemon.log"
+expect rly-mv-04-new-flows-after-the-move "FIXTURE=workshop" wait_fetch l "$AW" FIXTURE=workshop 10
 
 echo "== forced relay with a healthy direct path"
 unblock_direct

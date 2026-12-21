@@ -143,7 +143,9 @@ Start two `outsy-control` processes with the same `--state` directory and certif
 
 Device certificates on a hybrid network carry an ML-DSA-65 key as well, and every handshake is signed with both keys. After `add-pq`, run `outsy network export-control` again and copy only `issuer.json` to the coordinator, then reissue its certificate with `outsy service issue`. Members get the second key at their next certificate check. Once `outsy status` shows every peer as hybrid, `outsy network require-hybrid` (then sign and publish) makes nodes refuse classical certificates. The handshake uses a signature scheme from the range TLS keeps for private use, so only Outsy talks to Outsy this way.
 
-The device key can be sealed to the machine with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
+`outsy join --tpm` (also `outsy enroll --tpm`, `outsy identity init --tpm`, `Member::join_tpm`) makes the device key inside the TPM, by default `/dev/tpmrm0`, and the key never leaves it. The key file holds only what the TPM wrapped with its own storage key. The ML-DSA seed is sealed to the same TPM, so a copy of the disk is useless on another machine. On a coordinator, `outsy tpm seal operator.json` (and the same for `issuer.json` and the service key) seals the file in place, and `outsy-control` unseals it when it starts. `OUTSY_TPM` names another device, such as a socket like `unix:/run/swtpm/sock`. Outsy talks to the TPM itself, with no TPM library to install.
+
+Without a TPM, the device key can be sealed with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
 
 Release files carry a Sigstore attestation: `gh attestation verify outsy_0.3.0_amd64.deb --repo nky001/outsy`.
 </details>
@@ -165,12 +167,12 @@ Four TCP streams for six seconds between isolated networks on one laptop. This c
 - A redeemed invite makes a device a member for 7 days. It stays one after that only once a policy lists it: the coordinator does so itself with an operator key, or you run `outsy policy pull` and sign.
 - Upgrade every node before using operator keys, coordinator address lists or `outsy policy pull`. Older versions refuse policies that carry them.
 - A join token holds the invite secret and the root it trusts. Send it the way you would send a password.
-- Automatic path choice is for applications on `outsy-sdk`. The tunnel daemon `outsyd` still dials configured addresses or a relay you set. A session stays on the path it started on, and a NAT that changes ports for every destination always needs the relay.
+- Automatic path choice, not yet released for `outsyd`: the daemon tries configured addresses and those the coordinator knows (it asks the peer to open its NAT) all at once, then the relay. A session on the relay moves to a direct path once one answers, and open connections stay up across the move. `outsy-sdk` sessions stay on the path they started on. A NAT that changes ports for every destination always needs the relay.
 - `outsy-relay --tcp` accepts any TCP connection and passes it to the member it names. Members still authenticate each other end to end.
 - Two coordinators share one directory. Metrics endpoints have no authentication, so keep them on loopback. The request limits were tested against a flood from one address, not a distributed one.
-- A device key sealed with `systemd-creds` is decrypted into memory; it is not used inside the TPM, and enrolling writes it to disk before you seal it.
+- TPM keys are not yet released. The device key stays inside the TPM, but an operator or issuer key sealed with `outsy tpm seal` is decrypted into memory while the coordinator runs; TPMs cannot sign with Ed25519 or ML-DSA. The owner hierarchy must have no password, and TPM keys have been tested against swtpm, not yet against hardware chips. A key sealed with `systemd-creds` is likewise decrypted into memory.
 - Nodes run on Linux. On Windows you get the command line, or a node inside WSL2. There are no macOS or phone apps.
-- Hybrid signatures cover policies, operator certificates and, not yet released, device certificates and the handshake. Service certificates issued before `add-pq` stay classical until you reissue them. The ML-DSA seed is a file beside the device key, and is not sealed with `systemd-creds` yet.
+- Hybrid signatures cover policies, operator certificates and, not yet released, device certificates and the handshake. Service certificates issued before `add-pq` stay classical until you reissue them. Beside a software key the ML-DSA seed is a plain file (0600); beside a TPM key it is sealed to the TPM.
 - There is no apt repository yet, and the Rust API may change before 1.0.
 - There has been no independent security audit. Report problems as described in [SECURITY.md](SECURITY.md).
 

@@ -95,8 +95,13 @@ async fn apply(sh: &Arc<Shared>, r: CtlResp) -> Result<(), String> {
             }),
         },
         CtlResp::Policy { signed: None, now } => clock_note(now).map_or(Ok(()), Err),
-        // Calls between applications; the tunnel daemon has its own dialing.
-        CtlResp::Punch { .. } => Ok(()),
+        // A peer is about to dial: open this side's NAT toward it.
+        CtlResp::Punch { to } => {
+            for addr in to.iter().filter_map(|a| a.parse::<SocketAddr>().ok()) {
+                punch(sh, addr);
+            }
+            Ok(())
+        }
         CtlResp::Err { code, message } => Err(format!("{code}: {message}")),
         _ => Err("unexpected coordinator response".into()),
     }
@@ -127,7 +132,9 @@ async fn follow(sh: &Arc<Shared>) -> Result<(), String> {
         have_root,
         have_generation,
         have_memberships,
-        candidates: vec![],
+        candidates: local_candidate(sh, conn.remote_address())
+            .into_iter()
+            .collect(),
     };
     ctl::write_msg(&mut tx, &req)
         .await
@@ -173,6 +180,64 @@ pub async fn control_loop(sh: Arc<Shared>) {
             }
         }
         tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+}
+
+/// Where peers can reach this node on its own network: the address it would
+/// use toward the coordinator, with the port it listens on. Only a node that
+/// accepts sessions has one.
+fn local_candidate(sh: &Shared, toward: SocketAddr) -> Option<String> {
+    sh.cfg.net.listen?;
+    let bound = sh.endpoint.local_addr().ok()?;
+    if !bound.ip().is_unspecified() {
+        return Some(bound.to_string());
+    }
+    // Connecting a UDP socket sends nothing; it only picks the source address.
+    let probe = std::net::UdpSocket::bind(SocketAddr::new(bound.ip(), 0)).ok()?;
+    probe.connect(toward).ok()?;
+    Some(SocketAddr::new(probe.local_addr().ok()?.ip(), bound.port()).to_string())
+}
+
+/// A few packets toward `to`, so this side's NAT lets its answer in. The name
+/// matches no certificate: nothing is ever established.
+fn punch(sh: &Shared, to: SocketAddr) {
+    let cfg = sh
+        .clients
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peer
+        .clone();
+    if let Ok(attempt) = sh.endpoint.connect_with(cfg, to, "punch.invalid") {
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(1), attempt).await;
+        });
+    }
+}
+
+/// Addresses the coordinator knows for `peer`; it also asks the peer to open
+/// its NAT toward the address this request came from.
+pub async fn find(sh: &Arc<Shared>, peer: &str) -> Vec<SocketAddr> {
+    let Ok(conn) = connect_coordinator(sh).await else {
+        return vec![];
+    };
+    let r: Result<CtlResp, _> = ctl::call(
+        &conn,
+        &CtlReq::Find {
+            peer: peer.to_string(),
+        },
+    )
+    .await;
+    // Keep the coordinator's connection (and so our NAT mapping) a moment
+    // longer: the peer's punch and our dial follow right away.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        conn.close(0u32.into(), b"done");
+    });
+    match r {
+        Ok(CtlResp::Found { candidates }) => {
+            candidates.iter().filter_map(|a| a.parse().ok()).collect()
+        }
+        _ => vec![],
     }
 }
 

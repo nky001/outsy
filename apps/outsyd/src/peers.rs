@@ -16,6 +16,13 @@ pub const CLOSE_REVOKED: u32 = 1;
 pub const CLOSE_DUPLICATE: u32 = 2;
 pub const CLOSE_AGED: u32 = 3;
 pub const CLOSE_EXPIRED: u32 = 4;
+pub const CLOSE_MOVED: u32 = 5;
+
+/// How long a session that lost to a better one keeps carrying what is
+/// already in flight on it.
+const MOVE_GRACE: Duration = Duration::from_secs(2);
+/// How long all direct candidates together get before the relay is tried.
+const DIRECT_PATIENCE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "req", rename_all = "snake_case")]
@@ -93,10 +100,25 @@ fn register(sh: &Arc<Shared>, pc: Arc<PeerConn>) -> bool {
                 }
             };
             let (a, b) = (init(&pc), init(old));
-            // Both ends apply the same rule: the session started by the
-            // smaller node id wins; ties (same initiator) prefer the newer.
-            let keep_new = a <= b;
-            if keep_new {
+            // Both ends apply the same rules: a direct session beats a
+            // relayed one; otherwise the session started by the smaller node
+            // id wins, and ties (same initiator) prefer the newer.
+            let moved = old.via_relay && !pc.via_relay;
+            let keep_new = match (old.via_relay, pc.via_relay) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => a <= b,
+            };
+            if keep_new && moved {
+                // Make before break: the new session carries traffic from now
+                // on, the old one drains what it already had.
+                tracing::info!(peer = %pc.id, remote = %pc.conn.remote_address(), "moved from the relay to a direct path");
+                let old = old.conn.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(MOVE_GRACE).await;
+                    old.close(CLOSE_MOVED.into(), b"moved to a direct path");
+                });
+            } else if keep_new {
                 old.conn.close(CLOSE_DUPLICATE.into(), b"duplicate session");
             } else {
                 pc.conn.close(CLOSE_DUPLICATE.into(), b"duplicate session");
@@ -160,7 +182,10 @@ pub async fn run_conn(sh: Arc<Shared>, conn: quinn::Connection, id: String, dial
     streams.abort();
     pull.abort();
     unregister(&sh, &pc);
-    sh.engine.forget_peer(&id);
+    // A session that moved hands its flows to the one that replaced it.
+    if sh.conn(&id).is_none() {
+        sh.engine.forget_peer(&id);
+    }
     tracing::info!(peer = %id, "session closed");
 }
 
@@ -367,7 +392,9 @@ pub fn desired(sh: &Shared) -> Vec<(String, Vec<SocketAddr>)> {
         for sp in sh.cfg.peers.iter().filter(|p| p.node_id == n.id) {
             addrs.extend(sp.endpoints.iter().copied());
         }
-        if !addrs.is_empty() || (sh.cfg.relay.is_some() && n.role == Role::Gateway) {
+        // A gateway can also be found through the coordinator or the relay.
+        let findable = sh.cfg.control.is_some() || sh.cfg.relay.is_some();
+        if !addrs.is_empty() || (findable && n.role == Role::Gateway) {
             addrs.dedup();
             out.insert(n.id.clone(), addrs);
         }
@@ -411,49 +438,24 @@ pub async fn dial_loop(sh: Arc<Shared>) {
             tokio::spawn(async move {
                 let mut ok = false;
                 let force = sh.cfg.relay.as_ref().map(|r| r.force).unwrap_or(false);
-                let mut cands: Vec<SocketAddr> = if force { vec![] } else { addrs };
-                let mut relay_tried = false;
-                let mut i = 0;
-                loop {
-                    if i >= cands.len() {
-                        // Direct candidates exhausted (or forced): ask the relay where the node is.
-                        if relay_tried || sh.cfg.relay.is_none() {
-                            break;
-                        }
-                        relay_tried = true;
-                        match crate::svc::relay_resolve(&sh, &id).await {
-                            Some(ra) => cands.push(ra),
-                            None => break,
-                        }
-                    }
-                    let a = cands[i];
-                    i += 1;
-                    let cfg = sh
-                        .clients
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .peer
-                        .clone();
-                    match tokio::time::timeout(
-                        Duration::from_secs(4),
-                        dial_with(&sh.endpoint, cfg, a, &id),
-                    )
-                    .await
+                let direct = if force {
+                    None
+                } else {
+                    dial_direct(&sh, &id, addrs).await
+                };
+                let conn = match direct {
+                    Some(c) => Some(c),
+                    None => dial_relayed(&sh, &id).await,
+                };
+                if let Some(conn) = conn {
+                    ok = true;
                     {
-                        Ok(Ok(conn)) => {
-                            ok = true;
-                            {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(e) = st.get_mut(&id) {
-                                    e.1 = Duration::from_millis(500);
-                                }
-                            }
-                            run_conn(sh.clone(), conn, id.clone(), true).await;
-                            break;
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(e) = st.get_mut(&id) {
+                            e.1 = Duration::from_millis(500);
                         }
-                        Ok(Err(e)) => tracing::debug!(peer = %id, %a, "dial failed: {e}"),
-                        Err(_) => tracing::debug!(peer = %id, %a, "dial timed out"),
                     }
+                    run_conn(sh.clone(), conn, id.clone(), true).await;
                 }
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(e) = st.get_mut(&id) {
@@ -464,6 +466,112 @@ pub async fn dial_loop(sh: Arc<Shared>) {
                     e.0 = Instant::now() + e.1;
                 }
             });
+        }
+    }
+}
+
+fn peer_client(sh: &Shared) -> quinn::ClientConfig {
+    sh.clients
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peer
+        .clone()
+}
+
+/// Every direct address of `id` at once: the configured ones, and those the
+/// coordinator knows (which also has the peer open its NAT toward us). The
+/// first handshake to finish wins.
+async fn dial_direct(
+    sh: &Arc<Shared>,
+    id: &str,
+    mut cands: Vec<SocketAddr>,
+) -> Option<quinn::Connection> {
+    if sh.cfg.control.is_some() {
+        cands.extend(crate::svc::find(sh, id).await);
+    }
+    let mut seen = std::collections::HashSet::new();
+    cands.retain(|a| seen.insert(*a));
+    // The relay is not a direct path, whatever the coordinator saw.
+    if let Some(r) = &sh.cfg.relay {
+        cands.retain(|a| a.ip() != r.addr.ip());
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    let mut attempts = tokio::task::JoinSet::new();
+    for a in cands {
+        let (ep, cfg, id) = (sh.endpoint.clone(), peer_client(sh), id.to_string());
+        attempts.spawn(async move { (a, dial_with(&ep, cfg, a, &id).await) });
+    }
+    let deadline = tokio::time::Instant::now() + DIRECT_PATIENCE;
+    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, attempts.join_next()).await {
+        match done {
+            Ok((a, Ok(conn))) => {
+                tracing::debug!(peer = %id, %a, "direct path");
+                // Later winners are not needed; dropping them closes them.
+                attempts.abort_all();
+                return Some(conn);
+            }
+            Ok((a, Err(e))) => tracing::debug!(peer = %id, %a, "dial failed: {e}"),
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// Through the relay, when one is configured and holds a place for `id`.
+async fn dial_relayed(sh: &Arc<Shared>, id: &str) -> Option<quinn::Connection> {
+    sh.cfg.relay.as_ref()?;
+    let a = crate::svc::relay_resolve(sh, id).await?;
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        dial_with(&sh.endpoint, peer_client(sh), a, id),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => Some(conn),
+        Ok(Err(e)) => {
+            tracing::debug!(peer = %id, %a, "relayed dial failed: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(peer = %id, %a, "relayed dial timed out");
+            None
+        }
+    }
+}
+
+/// Sessions on the relay keep looking for a direct path; one that answers
+/// replaces the relayed session (see `register`). `OUTSY_PATH_CHECK_SECS`
+/// sets how often, 20 seconds by default.
+pub async fn upgrade_loop(sh: Arc<Shared>) {
+    if sh.cfg.relay.as_ref().is_none_or(|r| r.force) {
+        return;
+    }
+    let every = std::env::var("OUTSY_PATH_CHECK_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20u64)
+        .max(1);
+    loop {
+        tokio::time::sleep(Duration::from_secs(every)).await;
+        if !sh.engine.live() {
+            continue;
+        }
+        let relayed: Vec<String> = sh
+            .conns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.via_relay && c.dialed && c.conn.close_reason().is_none())
+            .map(|c| c.id.clone())
+            .collect();
+        let known: HashMap<String, Vec<SocketAddr>> = desired(&sh).into_iter().collect();
+        for id in relayed {
+            let addrs = known.get(&id).cloned().unwrap_or_default();
+            if let Some(conn) = dial_direct(&sh, &id, addrs).await {
+                tokio::spawn(run_conn(sh.clone(), conn, id, true));
+            }
         }
     }
 }

@@ -207,6 +207,7 @@ async fn run(paths: Paths) -> Result<(), (i32, String)> {
     tokio::spawn(tunnel::read_loop(sh.clone(), tun));
     tokio::spawn(peers::accept_loop(sh.clone()));
     tokio::spawn(peers::dial_loop(sh.clone()));
+    tokio::spawn(peers::upgrade_loop(sh.clone()));
     tokio::spawn(reconcile_loop(sh.clone()));
     tokio::spawn(identity::watch(sh.clone(), chain_pem.clone()));
     if let Some(addr) = sh.cfg.net.metrics {

@@ -172,6 +172,7 @@ start_node() {
   rm -f "$LAB/$k/run/outsyd.sock"
   ( exec ip netns exec "${NS[$k]}" setpriv --reuid=$DUID --regid=$DUID --clear-groups \
       env OUTSY_STATE_DIR="$LAB/$k/state" OUTSY_RUN_DIR="$LAB/$k/run" OUTSY_CONFIG="$LAB/$k/node.toml" RUST_LOG="${RUST_LOG:-info}" \
+      ${OUTSY_PATH_CHECK_SECS:+OUTSY_PATH_CHECK_SECS=$OUTSY_PATH_CHECK_SECS} \
       "$BIN/outsyd" run >"$LAB/$k/daemon.log" 2>&1 ) &
   echo $! >"$LAB/$k/daemon.pid"
   for _ in $(seq 80); do
