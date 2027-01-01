@@ -232,6 +232,7 @@ mod operator {
             who: Principal::Group("contractors".into()),
             site: WORKSHOP.into(),
             service: service.map(Into::into),
+            always: false,
         }
     }
 

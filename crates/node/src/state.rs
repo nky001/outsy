@@ -364,6 +364,7 @@ impl Store {
         if let Some(held) = self.load_signed() {
             signed.merge_verdicts(&held);
         }
+        signed.prune_verdicts(&bundle);
         let mut c = Compiled::accept(
             &signed,
             &bundle,

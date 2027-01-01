@@ -23,3 +23,6 @@ outsy-trust = { version = "0.4.0", path = "../../crates/trust" }
 outsy-policy = { version = "0.4.0", path = "../../crates/policy" }
 outsy-transport = { version = "0.4.0", path = "../../crates/transport" }
 outsy-node = { version = "0.4.0", path = "../../crates/node" }
+
+[dev-dependencies]
+outsy-sdk = { version = "0.4.0", path = "../../crates/sdk" }

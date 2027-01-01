@@ -12,12 +12,14 @@
 pub mod hybrid;
 mod operator;
 mod pq;
+mod statement;
 mod token;
 pub mod tpm;
 mod verdict;
 pub use operator::{
     Delegated, OperatorCert, OperatorCredential, Scope, SignedOperator, OPERATOR_DOMAIN,
 };
+pub use statement::{SignedAsk, SignedReport};
 pub use token::{JoinToken, TOKEN_PREFIX};
 pub use verdict::{SignedVerdict, Verdict};
 

@@ -70,14 +70,21 @@ async fn serve_conn(co: Arc<Coord>, conn: quinn::Connection) {
                 have_generation,
                 have_memberships,
                 candidates,
+                have_verdicts,
+                trials,
             } = req
             {
                 co.watch(
                     who,
                     from,
                     candidates,
-                    (have_root, have_generation),
-                    have_memberships,
+                    coord::Held {
+                        root: have_root,
+                        generation: have_generation,
+                        memberships: have_memberships,
+                        verdicts: have_verdicts,
+                    },
+                    trials,
                     tx,
                 )
                 .await;
@@ -95,7 +102,19 @@ async fn serve_conn(co: Arc<Coord>, conn: quinn::Connection) {
                     have_generation,
                     have_memberships,
                     have_root,
-                } => co.policy_for(who, have_root, have_generation, have_memberships),
+                    have_verdicts,
+                    trials,
+                } => co.policy_for(
+                    who,
+                    have_root,
+                    have_generation,
+                    (have_memberships, have_verdicts),
+                    trials,
+                ),
+                CtlReq::Verdict { verdict } => co.verdict(verdict),
+                CtlReq::Report { report } => co.report(who, report),
+                CtlReq::Trial { ask } => co.trial(ask),
+                CtlReq::Probe { ask } => co.probe(ask),
                 CtlReq::Publish { signed } => co.publish(signed),
                 CtlReq::Renew { csr_pem, pq } => co.renew(who, &csr_pem, pq.as_ref()),
                 CtlReq::Watch { .. } => coord::err(outsy_model::Code::Invalid, "not expected here"),

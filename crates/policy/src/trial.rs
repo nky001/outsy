@@ -129,6 +129,67 @@ impl Compiled {
     }
 }
 
+/// Why `new` cannot be published on trial over `base`: changes whose fallback
+/// would not mean what either policy says.
+pub fn trial_refusal(base: &Policy, new: &Policy) -> Option<String> {
+    if base.pq_signer != new.pq_signer {
+        return Some(
+            "adding the second signing key cannot be undone; publish it on its own".into(),
+        );
+    }
+    if base.tenant != new.tenant {
+        return Some("the two policies belong to different networks".into());
+    }
+    for s in &new.services {
+        if base
+            .services
+            .iter()
+            .any(|b| b.id == s.id && b.site != s.site)
+        {
+            return Some(format!(
+                "service id {} now means something at another site; give it a new id",
+                s.id
+            ));
+        }
+    }
+    // Moving something and rewriting the rules written against its address or
+    // port in one step: the fallback would use the old address with new rules.
+    let moved: HashSet<&str> = new
+        .sites
+        .iter()
+        .filter(|s| {
+            let Some(old) = base.site(&s.id) else {
+                return false;
+            };
+            s.exports.iter().any(|e| {
+                old.exports
+                    .iter()
+                    .any(|o| o.id == e.id && (o.cidr != e.cidr || o.alias != e.alias))
+            }) || new.services.iter().filter(|x| x.site == s.id).any(|x| {
+                base.services
+                    .iter()
+                    .any(|o| o.id == x.id && (o.addr != x.addr || o.port != x.port))
+            })
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+    let narrowed = |p: &Policy| -> Vec<Grant> {
+        p.grants
+            .iter()
+            .filter(|g| moved.contains(g.resource.site.as_str()))
+            .filter(|g| g.resource.cidr.is_some() || !g.resource.ports.is_empty())
+            .cloned()
+            .collect()
+    };
+    let (before, after) = (narrowed(base), narrowed(new));
+    if before != after {
+        return Some(
+            "this moves an address or port and changes rules written against addresses or ports at the same site; publish the two separately".into(),
+        );
+    }
+    None
+}
+
 /// Base narrowed by `new`, which is already compiled.
 fn fallback(
     mut base: Policy,

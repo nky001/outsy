@@ -2,18 +2,20 @@
 //! changes an operator key is allowed to make.
 
 use crate::limit::Limiter;
-use outsy_model::{Code, Invite, Policy, Role, SecurityProfile, CLAIM_GRACE_SECS};
+use outsy_model::{Code, Invite, Policy, Role, SecurityProfile, TrialReport, CLAIM_GRACE_SECS};
 use outsy_node::adminproto::Status;
 use outsy_node::ctlproto::CtlResp;
 use outsy_node::state::write_atomic;
-use outsy_policy::{adopt_claims, validate, wall_secs, Compiled};
+use outsy_policy::{
+    adopt_claims, trial_refusal, validate, wall_secs, Compiled, TrialStatus, MAX_TRIAL_CHECKS,
+};
 use outsy_transport::{ctl, quinn};
 use outsy_trust::hybrid::PqRequest;
 use outsy_trust::{
-    IssuerCredential, MembershipProof, OperatorCert, OperatorCredential, Scope, SignedPolicy,
-    TrustBundle,
+    IssuerCredential, MembershipProof, OperatorCert, OperatorCredential, Scope, SignedAsk,
+    SignedPolicy, SignedReport, SignedVerdict, TrustBundle,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -28,9 +30,22 @@ struct Presence {
     punch: mpsc::Sender<Vec<String>>,
 }
 
+/// What a watching node says it already holds.
+#[derive(Clone, Copy)]
+pub struct Held {
+    pub root: u64,
+    pub generation: u64,
+    pub memberships: usize,
+    pub verdicts: usize,
+}
+
 pub struct Inner {
     base: Option<SignedPolicy>,
     claims: Vec<MembershipProof>,
+    /// What each node last reported on the held policy's trial.
+    reports: BTreeMap<String, SignedReport>,
+    /// The latest request to test connections, and what came back.
+    probe: Option<(SignedAsk, BTreeMap<String, SignedReport>)>,
 }
 
 pub struct Coord {
@@ -51,6 +66,9 @@ pub struct Coord {
     handshakes: AtomicUsize,
     refused: Mutex<BTreeMap<&'static str, u64>>,
     present: Mutex<HashMap<String, Presence>>,
+    /// What each member last said it holds: root generation, generation and
+    /// verdicts. Its own word, not what was sent to it.
+    holds: Mutex<HashMap<String, (u64, u64, usize)>>,
     seq: AtomicU64,
     /// Set while the policy requires ML-DSA device authentication.
     pub pq_required: Arc<AtomicBool>,
@@ -99,7 +117,12 @@ impl Coord {
             issuer: RwLock::new(issuer),
             issuer_file: Mutex::new(String::new()),
             certificate: RwLock::new(String::new()),
-            inner: Mutex::new(Inner { base, claims }),
+            inner: Mutex::new(Inner {
+                base,
+                claims,
+                reports: BTreeMap::new(),
+                probe: None,
+            }),
             compiled: RwLock::new(None),
             changed: watch::Sender::new(0),
             claimed: broadcast::Sender::new(256),
@@ -108,6 +131,7 @@ impl Coord {
             handshakes: AtomicUsize::new(0),
             refused: Mutex::new(BTreeMap::new()),
             present: Mutex::new(HashMap::new()),
+            holds: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             pq_required: Arc::new(AtomicBool::new(false)),
         };
@@ -172,7 +196,243 @@ impl Coord {
     }
 
     pub fn sync(&self) {
-        self.refresh(&mut self.lock());
+        let mut i = self.lock();
+        self.refresh(&mut i);
+        // A trial nobody kept ends here too, and takes members with it.
+        let due = self
+            .compiled()
+            .and_then(|c| c.next_deadline())
+            .is_some_and(|t| t <= wall_secs());
+        if due {
+            self.recompute(&i);
+        }
+    }
+
+    fn trial_status(&self) -> Option<TrialStatus> {
+        Some(self.compiled()?.trial.as_ref()?.status)
+    }
+
+    /// Whether anything may be added on top of the held policy. While a trial
+    /// is open, or after one was dropped, only taking away is safe.
+    fn may_add(&self) -> bool {
+        matches!(self.trial_status(), None | Some(TrialStatus::Kept))
+    }
+
+    fn note_holds(&self, id: &str, root: u64, generation: u64, verdicts: usize) {
+        self.holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), (root, generation, verdicts));
+    }
+
+    /// Members that have not said they hold what is held here.
+    fn unconfirmed(&self, held: Option<&SignedPolicy>) -> Vec<String> {
+        let (Some(c), Some(held)) = (self.compiled(), held) else {
+            return Vec::new();
+        };
+        let ours = (c.root_generation, c.policy.generation, held.verdicts.len());
+        let holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = c
+            .nodes
+            .keys()
+            .filter(|id| holds.get(*id).is_none_or(|theirs| *theirs < ours))
+            .cloned()
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Members that have said they can follow a trial.
+    fn capable(&self) -> BTreeSet<String> {
+        std::fs::read_to_string(self.dir.join("capable.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn note_capable(&self, id: &str, trials: bool) {
+        if self.capable().contains(id) == trials {
+            return;
+        }
+        let _shared = self.exclusive();
+        let mut set = self.capable();
+        if trials {
+            set.insert(id.to_string());
+        } else {
+            set.remove(id);
+        }
+        let text = serde_json::to_string(&set).unwrap_or_default();
+        if let Err(e) = write_atomic(&self.dir.join("capable.json"), text.as_bytes(), false) {
+            tracing::warn!("cannot write capable.json: {e}");
+        }
+    }
+
+    /// Why a policy on trial cannot be published over what is held.
+    fn refuse_trial(
+        &self,
+        held: Option<&SignedPolicy>,
+        signed: &SignedPolicy,
+        p: &Policy,
+    ) -> Option<(Code, String)> {
+        let trial = p.trial.as_ref()?;
+        let Some(held) = held else {
+            return Some((
+                Code::Invalid,
+                "the first policy of a network cannot be on trial".into(),
+            ));
+        };
+        if held.payload == signed.payload {
+            return None;
+        }
+        // The last kept policy: the held one, unless its own trial was dropped.
+        let kept = match self.trial_status() {
+            Some(TrialStatus::OnTrial) => {
+                return Some((
+                    Code::Stale,
+                    "a trial is already open: keep or drop it first".into(),
+                ))
+            }
+            Some(TrialStatus::Reverted) => match &held.base {
+                Some(b) => b.as_ref(),
+                None => return Some((Code::Invalid, "the held trial has no base".into())),
+            },
+            _ => held,
+        };
+        if trial.base != kept.full_digest() {
+            return Some((
+                Code::Stale,
+                "this trial was drafted over a different policy than the one held here".into(),
+            ));
+        }
+        let old = match kept.verify(&self.bundle) {
+            Ok(old) => old,
+            Err(e) => return Some((Code::AuthFailed, e.to_string())),
+        };
+        if let Some(why) = trial_refusal(&old, p) {
+            return Some((Code::Invalid, why));
+        }
+        let next = match Compiled::resolve(signed, &self.bundle, wall_secs()) {
+            Ok(next) => next,
+            Err(e) => return Some((e.code, e.reason)),
+        };
+        // A node that predates trials would refuse the whole policy and keep
+        // the access this one takes away.
+        let capable = self.capable();
+        let mut old_nodes: Vec<&str> = next
+            .nodes
+            .values()
+            .filter(|n| !capable.contains(&n.id))
+            .map(|n| n.name.as_str())
+            .collect();
+        old_nodes.sort_unstable();
+        (!old_nodes.is_empty()).then(|| {
+            (
+                Code::Invalid,
+                format!(
+                    "these members have not shown that they can follow a trial: {}. Upgrade and connect them, or revoke them",
+                    old_nodes.join(", ")
+                ),
+            )
+        })
+    }
+
+    pub fn verdict(&self, verdict: SignedVerdict) -> CtlResp {
+        let v = match verdict.verify(&self.bundle) {
+            Ok(v) => v,
+            Err(e) => return err(Code::AuthFailed, format!("verdict rejected: {e}")),
+        };
+        let _shared = self.exclusive();
+        let mut i = self.lock();
+        self.refresh(&mut i);
+        let Some(mut held) = i.base.clone() else {
+            return err(Code::NotFound, "no policy published yet");
+        };
+        if held.trial_subject() != v.policy {
+            return err(
+                Code::Stale,
+                "that verdict is for a policy no longer held here",
+            );
+        }
+        if !held.verdicts.contains(&verdict) {
+            held.verdicts.push(verdict);
+            if let Err(e) = self.store(&mut i, held) {
+                return err(Code::Invalid, e);
+            }
+        }
+        let word = if v.keep { "kept" } else { "dropped" };
+        tracing::info!("trial {word}");
+        CtlResp::Ok {
+            message: format!("trial {word}"),
+        }
+    }
+
+    pub fn report(&self, who: Option<String>, report: SignedReport) -> CtlResp {
+        let Some(id) = who else {
+            return err(Code::AuthFailed, "node certificate required");
+        };
+        let (node, said) = match report.verify::<TrialReport>() {
+            Ok(x) => x,
+            Err(e) => return err(Code::AuthFailed, e.to_string()),
+        };
+        if node != id || !self.is_member(&id) {
+            return err(Code::AuthFailed, "not this member's report");
+        }
+        // One more than the connections: a gateway adds its own host rules.
+        if said.checks.len() > MAX_TRIAL_CHECKS + 1 {
+            return err(Code::Invalid, "too many checks");
+        }
+        let mut i = self.lock();
+        let on_held = i.base.as_ref().map(SignedPolicy::trial_subject) == Some(said.policy.clone());
+        match &mut i.probe {
+            Some((ask, reports)) if ask.id() == said.policy => {
+                reports.insert(id, report);
+            }
+            _ if on_held => {
+                i.reports.insert(id, report);
+            }
+            _ => {
+                return err(
+                    Code::Stale,
+                    "that report is for nothing this coordinator is waiting on",
+                )
+            }
+        }
+        CtlResp::Ok {
+            message: "report held".into(),
+        }
+    }
+
+    pub fn trial(&self, ask: SignedAsk) -> CtlResp {
+        if let Err(e) = ask.verify(&self.bundle, wall_secs()) {
+            return err(Code::AuthFailed, e.to_string());
+        }
+        let mut i = self.lock();
+        self.refresh(&mut i);
+        let probed = i.probe.iter().flat_map(|(_, r)| r.values());
+        let signed = self.snapshot(&i);
+        CtlResp::Trial {
+            unconfirmed: self.unconfirmed(signed.as_ref()),
+            signed,
+            capable: self.capable().into_iter().collect(),
+            reports: i.reports.values().chain(probed).cloned().collect(),
+        }
+    }
+
+    pub fn probe(&self, ask: SignedAsk) -> CtlResp {
+        match ask.verify(&self.bundle, wall_secs()) {
+            Ok(checks) if checks.len() <= MAX_TRIAL_CHECKS => {}
+            Ok(_) => return err(Code::Invalid, "too many checks"),
+            Err(e) => return err(Code::AuthFailed, e.to_string()),
+        }
+        self.lock().probe = Some((ask, BTreeMap::new()));
+        self.changed.send_modify(|v| *v += 1);
+        CtlResp::Ok {
+            message: "asked".into(),
+        }
+    }
+
+    fn probe_request(&self) -> Option<SignedAsk> {
+        self.lock().probe.as_ref().map(|(ask, _)| ask.clone())
     }
 
     /// Where `peer` is, telling it to expect the caller.
@@ -297,11 +557,13 @@ impl Coord {
     /// Rebuild the membership view used to admit refresh connections, and tell
     /// every watcher.
     fn recompute(&self, i: &Inner) {
-        let c = i.base.as_ref().and_then(|b| {
-            let p = b.verify(&self.bundle).ok()?;
-            let mut c = Compiled::from_policy(p, &i.claims, wall_secs());
-            c.root_generation = b.root_generation(&self.bundle).ok()?;
-            Some(Arc::new(c))
+        let c = self.snapshot(i).and_then(|mut s| {
+            // Every claim: those of invites already dropped change nothing.
+            s.memberships = i.claims.clone();
+            Compiled::resolve(&s, &self.bundle, wall_secs())
+                .map_err(|e| tracing::warn!("the held policy: {e}"))
+                .ok()
+                .map(Arc::new)
         });
         if let Some(c) = &c {
             let required = c.policy.min_profile.requires_pq_auth();
@@ -384,7 +646,18 @@ impl Coord {
                 }
             }
         }
+        if let Some((code, why)) = self.refuse_trial(i.base.as_ref(), &signed, &p) {
+            return err(code, format!("policy rejected: {why}"));
+        }
         let generation = p.generation;
+        // Publishing the same policy again keeps the verdicts on it.
+        let mut signed = signed;
+        if let Some(held) = &i.base {
+            signed.merge_verdicts(held);
+        }
+        if i.base.as_ref().map(SignedPolicy::trial_subject) != Some(signed.trial_subject()) {
+            i.reports.clear();
+        }
         if let Err(e) = self.store(&mut i, signed) {
             return err(Code::Invalid, e);
         }
@@ -409,9 +682,16 @@ impl Coord {
             return Err("no policy published yet".into());
         };
         let mut p = current.verify(&self.bundle).map_err(|e| e.to_string())?;
+        // A trial's base and verdicts travel with every policy built on it.
+        let (trial_base, verdicts) = (current.base.clone(), current.verdicts.clone());
         let base = match &current.delegated {
             Some(d) => d.base.clone(),
-            None => current,
+            None => {
+                let mut root = current;
+                root.base = None;
+                root.verdicts.clear();
+                root
+            }
         };
         let root = base.verify(&self.bundle).map_err(|e| e.to_string())?;
         if root.revoked_operators.contains(&cert.id) {
@@ -422,6 +702,7 @@ impl Coord {
         let span = root.expires_at.saturating_sub(root.issued_at);
         let extended = now.saturating_add(span).min(cert.expires_at);
         if cert.scopes.contains(&Scope::Lease)
+            && self.trial_status() != Some(TrialStatus::OnTrial)
             && p.expires_at.saturating_sub(now) < span / 2
             && extended > p.expires_at
         {
@@ -440,9 +721,11 @@ impl Coord {
             return Err(issue.to_string());
         }
         let generation = p.generation;
-        let signed = op
+        let mut signed = op
             .sign_policy(&self.bundle, &base, &p)
             .map_err(|e| e.to_string())?;
+        signed.base = trial_base;
+        signed.verdicts = verdicts;
         self.store(i, signed)?;
         tracing::info!(generation, "policy signed with the operator key");
         Ok(true)
@@ -467,9 +750,13 @@ impl Coord {
         if i.base.is_none() {
             return Ok(());
         }
+        if self.trial_status() == Some(TrialStatus::OnTrial) {
+            return Ok(());
+        }
         let claims = i.claims.clone();
+        let may_add = self.may_add();
         self.operate(&mut i, |p| {
-            Ok(!adopt_claims(p, &claims, wall_secs()).is_empty())
+            Ok(may_add && !adopt_claims(p, &claims, wall_secs()).is_empty())
         })
         .map(|_| ())
     }
@@ -490,6 +777,9 @@ impl Coord {
         let _shared = self.exclusive();
         let mut i = self.lock();
         self.refresh(&mut i);
+        if !self.may_add() {
+            return Err("the last change is on trial or was dropped: nothing can be added until a policy is kept".into());
+        }
         self.operate(&mut i, |p| {
             if p.nodes.iter().any(|n| n.name == name) || p.invites.iter().any(|x| x.name == name) {
                 return Err(format!("the name '{name}' is already taken"));
@@ -529,8 +819,11 @@ impl Coord {
             })
             .ok_or_else(|| format!("no member '{who}'"))?;
         let claims = i.claims.clone();
+        let may_add = self.may_add();
         self.operate(&mut i, |p| {
-            adopt_claims(p, &claims, wall_secs());
+            if may_add {
+                adopt_claims(p, &claims, wall_secs());
+            }
             p.nodes.retain(|n| n.id != listed.id);
             if !p.revoked_nodes.contains(&listed.id) {
                 p.revoked_nodes.push(listed.id.clone());
@@ -730,7 +1023,7 @@ impl Coord {
             tracing::info!(invite, node = %node_id, "invite redeemed");
         }
         self.recompute(&i);
-        if self.operator.is_some() {
+        if self.operator.is_some() && self.may_add() {
             let claims = i.claims.clone();
             if let Err(e) = self.operate(&mut i, |p| {
                 Ok(!adopt_claims(p, &claims, wall_secs()).is_empty())
@@ -804,13 +1097,15 @@ impl Coord {
         root: Option<u64>,
         generation: u64,
         memberships: usize,
+        verdicts: usize,
     ) -> Option<SignedPolicy> {
         let held = self.compiled()?;
         let ours = (held.root_generation, held.policy.generation);
         // A node that does not say which root it holds is compared by number.
         let theirs = (root.unwrap_or(ours.0), generation);
         let cur = self.current()?;
-        (ours > theirs || (ours == theirs && cur.memberships.len() != memberships)).then_some(cur)
+        let more = cur.memberships.len() != memberships || cur.verdicts.len() > verdicts;
+        (ours > theirs || (ours == theirs && more)).then_some(cur)
     }
 
     pub fn policy_for(
@@ -818,7 +1113,8 @@ impl Coord {
         who: Option<String>,
         have_root: Option<u64>,
         have_generation: u64,
-        have_memberships: usize,
+        (have_memberships, have_verdicts): (usize, usize),
+        trials: bool,
     ) -> CtlResp {
         let Some(id) = who else {
             return err(Code::AuthFailed, "node certificate required");
@@ -826,8 +1122,11 @@ impl Coord {
         if !self.is_member(&id) {
             return err(Code::AuthFailed, "not a member of the current policy");
         }
+        self.note_capable(&id, trials);
+        let root = have_root.or_else(|| self.compiled().map(|c| c.root_generation));
+        self.note_holds(&id, root.unwrap_or(0), have_generation, have_verdicts);
         CtlResp::Policy {
-            signed: self.newer_than(have_root, have_generation, have_memberships),
+            signed: self.newer_than(have_root, have_generation, have_memberships, have_verdicts),
             now: wall_secs(),
         }
     }
@@ -838,8 +1137,8 @@ impl Coord {
         who: Option<String>,
         from: SocketAddr,
         mut candidates: Vec<String>,
-        mut have: (u64, u64),
-        mut memberships: usize,
+        mut have: Held,
+        trials: bool,
         mut tx: quinn::SendStream,
     ) {
         let Some(id) = who else {
@@ -848,6 +1147,8 @@ impl Coord {
             let _ = tx.finish();
             return;
         };
+        self.note_capable(&id, trials);
+        self.note_holds(&id, have.root, have.generation, have.verdicts);
         let mut changed = self.changed.subscribe();
         self.watching.fetch_add(1, Ordering::Relaxed);
         candidates.truncate(4);
@@ -868,6 +1169,7 @@ impl Coord {
                     punch,
                 },
             );
+        let mut probed = String::new();
         loop {
             changed.borrow_and_update();
             if !self.is_member(&id) {
@@ -876,20 +1178,37 @@ impl Coord {
                 let _ = tx.finish();
                 break;
             }
-            if let Some(signed) = self.newer_than(Some(have.0), have.1, memberships) {
-                have = (
-                    signed.root_generation(&self.bundle).unwrap_or(have.0),
-                    signed
+            if let Some(signed) = self.newer_than(
+                Some(have.root),
+                have.generation,
+                have.memberships,
+                have.verdicts,
+            ) {
+                have = Held {
+                    root: signed.root_generation(&self.bundle).unwrap_or(have.root),
+                    generation: signed
                         .verify(&self.bundle)
                         .map(|p| p.generation)
-                        .unwrap_or(have.1),
-                );
-                memberships = signed.memberships.len();
+                        .unwrap_or(have.generation),
+                    memberships: signed.memberships.len(),
+                    verdicts: signed.verdicts.len(),
+                };
                 let msg = CtlResp::Policy {
                     signed: Some(signed),
                     now: wall_secs(),
                 };
                 if ctl::write_msg(&mut tx, &msg).await.is_err() {
+                    break;
+                }
+            }
+            let asked = self.probe_request().filter(|a| trials && a.id() != probed);
+            if let Some(ask) = asked {
+                probed = ask.id();
+                if ask.verify(&self.bundle, wall_secs()).is_ok()
+                    && ctl::write_msg(&mut tx, &CtlResp::Probe { ask })
+                        .await
+                        .is_err()
+                {
                     break;
                 }
             }

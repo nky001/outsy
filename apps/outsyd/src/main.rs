@@ -2,6 +2,7 @@
 //! scoped DNS and the local CLI socket. Host networking goes through the
 //! narrow privileged helper.
 
+mod checks;
 mod dnssrv;
 mod helperc;
 mod identity;
@@ -181,7 +182,9 @@ async fn run(paths: Paths) -> Result<(), (i32, String)> {
         state_note: Mutex::new("starting".into()),
         conflicts: Mutex::new(vec![]),
         applied_generation: AtomicU64::new(0),
+        host: Mutex::new(None),
         closed_by_expiry: AtomicBool::new(false),
+        checked: Default::default(),
         uid,
         clients: RwLock::new(clients),
         relay_port: std::sync::atomic::AtomicU16::new(0),
@@ -209,6 +212,8 @@ async fn run(paths: Paths) -> Result<(), (i32, String)> {
     tokio::spawn(peers::dial_loop(sh.clone()));
     tokio::spawn(peers::upgrade_loop(sh.clone()));
     tokio::spawn(reconcile_loop(sh.clone()));
+    // Started into an open trial: try its connections as if it had just arrived.
+    checks::after(&sh, &sh.policy());
     tokio::spawn(identity::watch(sh.clone(), chain_pem.clone()));
     if let Some(addr) = sh.cfg.net.metrics {
         match tokio::net::TcpListener::bind(addr).await {
@@ -267,14 +272,17 @@ async fn apply_plan(
     let plan = plan::build_plan(c, me, &sh.cfg);
     let gen = c.policy.generation;
     let h = sh.clone();
-    let r = tokio::task::spawn_blocking(move || h.helper.apply(plan, None, None))
-        .await
-        .map_err(|e| e.to_string())??;
-    if let outsy_platform::proto::Response::Err { message, .. } = r {
-        return Err(message);
+    let result = match tokio::task::spawn_blocking(move || h.helper.apply(plan, None, None)).await {
+        Ok(Ok(outsy_platform::proto::Response::Err { message, .. })) => Err(message),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(e.to_string()),
+    };
+    *sh.host.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, result.clone()));
+    if result.is_ok() {
+        sh.applied_generation.store(gen, Ordering::Relaxed);
     }
-    sh.applied_generation.store(gen, Ordering::Relaxed);
-    Ok(())
+    result
 }
 
 /// Lease expiry, policy changes and host drift, handled by one task.

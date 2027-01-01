@@ -39,7 +39,13 @@ pub struct Shared {
     pub state_note: Mutex<String>,
     pub conflicts: Mutex<Vec<String>>,
     pub applied_generation: AtomicU64,
+    /// The generation last given to the helper, and whether it took it.
+    /// `applied_generation` moves on either way, so that a failing plan is not
+    /// retried in a tight loop: it does not say the rules are in place.
+    pub host: Mutex<Option<(u64, Result<(), String>)>>,
     pub closed_by_expiry: AtomicBool,
+    /// The trial whose connections were last tried.
+    pub checked: Mutex<String>,
     pub uid: u32,
     /// Client configs built from the current device certificate.
     pub clients: RwLock<crate::identity::Clients>,
@@ -95,6 +101,7 @@ impl Shared {
             self.store.load_signed().or(Some(signed));
         self.closed_by_expiry.store(false, Ordering::Relaxed);
         self.switched(&before, &c);
+        crate::checks::after(self, &c);
         self.note("ok");
         self.changed.notify_waiters();
         Ok(gen)
@@ -115,6 +122,11 @@ impl Shared {
                     tracing::warn!(error = %e, "could not record that the trial was given up");
                 }
             }
+        }
+        // A verdict changes what is in force without changing the generation:
+        // the host plan is rebuilt whenever what is in force changed.
+        if c.digest != before.digest {
+            self.applied_generation.store(0, Ordering::Relaxed);
         }
         // Revocation takes effect on live sessions immediately.
         let conns: Vec<Arc<PeerConn>> = self

@@ -65,16 +65,21 @@ pub async fn connect_coordinator(sh: &Shared) -> Result<quinn::Connection, Strin
     Err(last)
 }
 
-fn held(sh: &Shared) -> (u64, u64, usize) {
+/// Root generation, generation, memberships and verdicts held.
+fn held(sh: &Shared) -> (u64, u64, usize, usize) {
     let c = sh.policy();
-    let memberships = sh
+    let (memberships, verdicts) = sh
         .signed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|s| s.memberships.len())
-        .unwrap_or(0);
-    (c.root_generation, c.policy.generation, memberships)
+        .map_or((0, 0), |s| (s.memberships.len(), s.verdicts.len()));
+    (
+        c.root_generation,
+        c.policy.generation,
+        memberships,
+        verdicts,
+    )
 }
 
 /// Take in one answer from the coordinator.
@@ -86,6 +91,9 @@ async fn apply(sh: &Arc<Shared>, r: CtlResp) -> Result<(), String> {
         } => match sh.install_policy(s) {
             Ok(g) => {
                 tracing::info!(generation = g, "policy from coordinator");
+                if sh.engine.policy().trial.is_some() {
+                    confirm_held(sh).await;
+                }
                 peers::announce(sh).await;
                 Ok(())
             }
@@ -95,6 +103,10 @@ async fn apply(sh: &Arc<Shared>, r: CtlResp) -> Result<(), String> {
             }),
         },
         CtlResp::Policy { signed: None, now } => clock_note(now).map_or(Ok(()), Err),
+        CtlResp::Probe { ask } => {
+            crate::checks::probe(sh, ask);
+            Ok(())
+        }
         // A peer is about to dial: open this side's NAT toward it.
         CtlResp::Punch { to } => {
             for addr in to.iter().filter_map(|a| a.parse::<SocketAddr>().ok()) {
@@ -107,15 +119,38 @@ async fn apply(sh: &Arc<Shared>, r: CtlResp) -> Result<(), String> {
     }
 }
 
+/// Tell the coordinator what is now held, so `policy status` can name the
+/// devices a change has not reached. The periodic refresh repeats it.
+async fn confirm_held(sh: &Arc<Shared>) {
+    let Ok(conn) = connect_coordinator(sh).await else {
+        return;
+    };
+    let (root, have_generation, have_memberships, have_verdicts) = held(sh);
+    let _: Result<CtlResp, _> = ctl::call(
+        &conn,
+        &CtlReq::Policy {
+            have_generation,
+            have_memberships,
+            have_root: Some(root),
+            have_verdicts,
+            trials: true,
+        },
+    )
+    .await;
+    conn.close(0u32.into(), b"done");
+}
+
 async fn refresh(sh: &Arc<Shared>) -> Result<(), String> {
     let conn = connect_coordinator(sh).await?;
-    let (root, have_generation, have_memberships) = held(sh);
+    let (root, have_generation, have_memberships, have_verdicts) = held(sh);
     let r: Result<CtlResp, _> = ctl::call(
         &conn,
         &CtlReq::Policy {
             have_generation,
             have_memberships,
             have_root: Some(root),
+            have_verdicts,
+            trials: true,
         },
     )
     .await;
@@ -126,7 +161,7 @@ async fn refresh(sh: &Arc<Shared>) -> Result<(), String> {
 /// Hold one stream open and install every policy as the coordinator sends it.
 async fn follow(sh: &Arc<Shared>) -> Result<(), String> {
     let conn = connect_coordinator(sh).await?;
-    let (have_root, have_generation, have_memberships) = held(sh);
+    let (have_root, have_generation, have_memberships, have_verdicts) = held(sh);
     let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
     let req = CtlReq::Watch {
         have_root,
@@ -135,6 +170,8 @@ async fn follow(sh: &Arc<Shared>) -> Result<(), String> {
         candidates: local_candidate(sh, conn.remote_address())
             .into_iter()
             .collect(),
+        have_verdicts,
+        trials: true,
     };
     ctl::write_msg(&mut tx, &req)
         .await

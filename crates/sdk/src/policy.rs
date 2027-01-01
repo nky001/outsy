@@ -56,6 +56,7 @@ impl PolicyAuthorizer {
         let mut held = self.inner.signed.lock().unwrap_or_else(|e| e.into_inner());
         let mut signed = signed.clone();
         signed.merge_verdicts(&held);
+        signed.prune_verdicts(&self.inner.bundle);
         let next = Compiled::accept(&signed, &self.inner.bundle, Some(have), now)?;
         *held = signed;
         let generation = next.policy.generation;

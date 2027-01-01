@@ -340,6 +340,29 @@ pub struct Trial {
     pub checks: Vec<TrialCheck>,
 }
 
+/// What one node found, signed with its device key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrialReport {
+    /// The verdict subject of the trial checked, or the id of the request to
+    /// test before one.
+    pub policy: String,
+    pub checks: Vec<CheckResult>,
+}
+
+/// The `service` of the failed result a member reports when it could not apply
+/// the host rules of a policy on trial.
+pub const HOST_CHECK: &str = "host-rules";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckResult {
+    pub service: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrialCheck {
@@ -363,6 +386,17 @@ impl Policy {
         self.nodes
             .iter()
             .find(|n| n.role == Role::Gateway && n.site.as_deref() == Some(site_id))
+    }
+
+    /// The gateways a trial's connections go to. Each has to say that it took
+    /// the new rules: for them, silence is not success.
+    pub fn trial_hosts(&self, checks: &[TrialCheck]) -> std::collections::BTreeSet<&str> {
+        checks
+            .iter()
+            .filter_map(|c| self.services.iter().find(|s| s.id == c.service))
+            .filter_map(|s| self.gateway_of(&s.site))
+            .map(|g| g.id.as_str())
+            .collect()
     }
 }
 

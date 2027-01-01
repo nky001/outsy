@@ -12,7 +12,7 @@ export LAB=${LAB:-/tmp/outsy-lab}
 SKIP_CARGO=0
 [ "${1:-}" = "--skip-cargo" ] && { SKIP_CARGO=1; shift; }
 SCRIPTS=("$@")
-[ ${#SCRIPTS[@]} -eq 0 ] && SCRIPTS=(static-two-site overlap-and-failures failure-paths operator-workflow relay-control membership nat hybrid tpm operator-safety ops)
+[ ${#SCRIPTS[@]} -eq 0 ] && SCRIPTS=(static-two-site overlap-and-failures failure-paths operator-workflow relay-control membership nat hybrid tpm operator-safety ops confirm)
 : >"$OUT/acceptance.jsonl"
 
 add() { # add <area> <case> <status> <detail>
@@ -35,7 +35,7 @@ area_of() {
   case $1 in
     relay-*|rly-*|cc-*|ctl-*|dep-*|enroll-*) echo DEP-01;;
     path-*) echo PATH-01;;
-    rev-*|exp-*|rst-*|trust-*|enr-*|mem-*|op-*|tok-*|psh-*|adr-*|sdk-*|key-*|nat-*|load-*|ha-*|api-*|hyb-*|clk-*|tpm-*|cert-*|adm-*) echo TRUST-01;;
+    rev-*|exp-*|rst-*|trust-*|enr-*|mem-*|op-*|tok-*|psh-*|adr-*|sdk-*|key-*|nat-*|load-*|ha-*|api-*|hyb-*|clk-*|tpm-*|cert-*|adm-*|cf-*) echo TRUST-01;;
     ops-*|safe-*) echo OPS-01;;
     hw-*) echo HW-01;;
     *) echo LAN-01;;
@@ -48,7 +48,7 @@ for s in "${SCRIPTS[@]}"; do
   echo "== $s"
   # Results left by the previous script must never count for this one.
   rm -f "$LAB/results.jsonl"
-  flock -o /tmp/outsy-lab.lock timeout -k 10 600 bash "$f" >"$OUT/$s.log" 2>&1 < /dev/null
+  flock -o /tmp/outsy-lab.lock timeout -k 10 900 bash "$f" >"$OUT/$s.log" 2>&1 < /dev/null
   rc=$?
   cp "$LAB/results.jsonl" "$OUT/$s.jsonl" 2>/dev/null || { add meta "$s" fail "no results produced"; continue; }
   while IFS= read -r line; do

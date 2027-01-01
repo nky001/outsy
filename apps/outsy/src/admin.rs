@@ -789,7 +789,7 @@ pub fn service_remove(a: &Admin, site: &str, name: &str) {
 impl Admin {
     /// Guardrails. An unreadable file stops the command: signing without the
     /// guards would be worse than not signing.
-    fn guards(&self) -> Vec<impact::Guard> {
+    pub fn guards(&self) -> Vec<impact::Guard> {
         match std::fs::read_to_string(self.p("guards.json")) {
             Ok(s) => serde_json::from_str(&s)
                 .unwrap_or_else(|e| fail(Code::Invalid, &format!("guards.json: {e}"))),
@@ -804,7 +804,7 @@ impl Admin {
             .unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
     }
 
-    fn history_file(&self, generation: u64) -> PathBuf {
+    pub fn history_file(&self, generation: u64) -> PathBuf {
         self.p("history").join(format!("{generation:08}.json"))
     }
 
@@ -858,7 +858,7 @@ fn compiled(p: &Policy) -> Compiled {
     Compiled::from_policy(p.clone(), &[], wall_secs())
 }
 
-pub fn guard_add(a: &Admin, who: &str, site: &str, service: Option<&str>) {
+pub fn guard_add(a: &Admin, who: &str, site: &str, service: Option<&str>, always: bool) {
     let p = a.draft();
     let sid = p
         .site_by_name(site)
@@ -883,6 +883,7 @@ pub fn guard_add(a: &Admin, who: &str, site: &str, service: Option<&str>) {
         who: parse_principal(&p, who),
         site: sid,
         service,
+        always,
     };
     println!("{}: {}", g.id, describe_guard(&p, &g));
     let broken = impact::violations(&compiled(&p), std::slice::from_ref(&g));
@@ -911,8 +912,9 @@ fn describe_guard(p: &Policy, g: &impact::Guard) -> String {
         )
     };
     format!(
-        "{} must never be able to connect to {what}",
-        impact::describe_principal(p, &g.who)
+        "{} must {} be able to connect to {what}",
+        impact::describe_principal(p, &g.who),
+        if g.always { "always" } else { "never" }
     )
 }
 
@@ -950,7 +952,7 @@ pub fn guard_remove(a: &Admin, id: &str) {
     println!("{id} removed");
 }
 
-fn print_impact(i: &impact::Impact) {
+pub fn print_impact(i: &impact::Impact) {
     if i.is_empty() {
         println!("access: unchanged");
         return;
@@ -1128,6 +1130,7 @@ pub fn policy_sign(a: &Admin, lease: &str, out: &Path) {
     let sec = a.secrets();
     let mut p = a.draft();
     p.generation += 1;
+    p.trial = None;
     p.issued_at = wall_secs();
     p.expires_at = p.issued_at + parse_duration(lease);
     let issues = policy_check(&p);

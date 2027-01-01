@@ -7,6 +7,7 @@ mod connectors;
 mod members;
 mod remote;
 mod scaffold;
+mod trial;
 mod ui;
 
 use admin::Admin;
@@ -443,8 +444,11 @@ enum GuardCmd {
     /// Refuse to sign any policy that would let this principal connect.
     Add {
         /// group:<name>, node:<name> or site-lan:<site>
+        #[arg(long, required_unless_present = "always", conflicts_with = "always")]
+        never: Option<String>,
+        /// The opposite: a trial refuses to lose this, and tests it.
         #[arg(long)]
-        never: String,
+        always: Option<String>,
         #[arg(long)]
         site: String,
         /// Protect one service instead of the whole site.
@@ -457,11 +461,41 @@ enum GuardCmd {
     },
 }
 
+#[derive(clap::Args)]
+struct CoordinatorAt {
+    #[arg(long)]
+    control: std::net::SocketAddr,
+    #[arg(long, default_value = "control.outsy.internal")]
+    server_name: String,
+    /// Defaults to trust.json in the admin directory.
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum PolicyCmd {
-    /// Hand a signed policy to a coordinator so nodes can fetch it.
+    /// Hand a signed policy to a coordinator so nodes can fetch it. With
+    /// --confirm, sign the draft and publish it on trial: nodes fall back
+    /// unless the connections that work now still work.
     Publish {
-        file: String,
+        /// A signed policy; leave out with --confirm.
+        #[arg(required_unless_present = "confirm", conflicts_with = "confirm")]
+        file: Option<String>,
+        /// How long the trial lasts, such as 2m.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Lease of the policy signed with --confirm.
+        #[arg(long, default_value = "24h")]
+        lease: String,
+        /// Give up a must-reach path on purpose, as site/service.
+        #[arg(long)]
+        lose: Vec<String>,
+        /// Node id whose connections must survive; this machine's by default.
+        #[arg(long)]
+        me: Option<String>,
+        /// Do not decide: leave it to `policy keep` or `policy drop`.
+        #[arg(long)]
+        manual: bool,
         #[arg(long)]
         control: std::net::SocketAddr,
         #[arg(long, default_value = "control.outsy.internal")]
@@ -469,6 +503,21 @@ enum PolicyCmd {
         /// Defaults to trust.json in the admin directory.
         #[arg(long)]
         bundle: Option<PathBuf>,
+    },
+    /// How the policy the coordinator holds is doing on trial.
+    Status {
+        #[command(flatten)]
+        at: CoordinatorAt,
+    },
+    /// Keep the policy on trial.
+    Keep {
+        #[command(flatten)]
+        at: CoordinatorAt,
+    },
+    /// Drop the policy on trial; what it took away stays taken away.
+    Drop {
+        #[command(flatten)]
+        at: CoordinatorAt,
     },
     /// Bring devices and changes from the coordinator into the draft.
     Pull {
@@ -628,8 +677,29 @@ fn main() {
             control,
             server_name,
             bundle,
+            confirm,
+            lease,
+            lose,
+            me,
+            manual,
         }) => {
-            let signed = admin::read_signed(&file);
+            if let Some(window) = confirm {
+                let co = trial::coordinator(&cli_admin_dir, control, server_name, bundle);
+                let me = me.or_else(|| client::node_id(&paths));
+                return trial::publish(
+                    &a,
+                    &co,
+                    trial::Publish {
+                        window: &window,
+                        lease: &lease,
+                        lose: &lose,
+                        me,
+                        manual,
+                        json,
+                    },
+                );
+            }
+            let signed = admin::read_signed(&file.unwrap_or_default());
             let b =
                 remote::load_bundle(&bundle.unwrap_or_else(|| cli_admin_dir.join("trust.json")));
             match remote::call(
@@ -715,6 +785,18 @@ fn main() {
                 ServerCmd::Revoke { node } => AdminReq::Revoke { node },
             };
             members::server(&socket, req, json)
+        }
+        Cmd::Policy(PolicyCmd::Status { at }) => {
+            let co = trial::coordinator(&cli_admin_dir, at.control, at.server_name, at.bundle);
+            trial::status(&a, &co, json)
+        }
+        Cmd::Policy(PolicyCmd::Keep { at }) => {
+            let co = trial::coordinator(&cli_admin_dir, at.control, at.server_name, at.bundle);
+            trial::verdict(&a, &co, true, json)
+        }
+        Cmd::Policy(PolicyCmd::Drop { at }) => {
+            let co = trial::coordinator(&cli_admin_dir, at.control, at.server_name, at.bundle);
+            trial::verdict(&a, &co, false, json)
         }
         Cmd::Policy(PolicyCmd::Pull { from, socket }) => {
             members::pull(&a, from.as_deref(), socket.as_deref())
@@ -808,9 +890,14 @@ fn main() {
         Cmd::Grant(GrantCmd::Remove { id }) => admin::grant_remove(&a, &id),
         Cmd::Guard(GuardCmd::Add {
             never,
+            always,
             site,
             service,
-        }) => admin::guard_add(&a, &never, &site, service.as_deref()),
+        }) => {
+            let must = always.is_some();
+            let who = always.or(never).unwrap_or_default();
+            admin::guard_add(&a, &who, &site, service.as_deref(), must)
+        }
         Cmd::Guard(GuardCmd::List) => admin::guard_list(&a, json),
         Cmd::Guard(GuardCmd::Remove { id }) => admin::guard_remove(&a, &id),
         Cmd::Service(ServiceCmd::Remove { site, name }) => admin::service_remove(&a, &site, &name),

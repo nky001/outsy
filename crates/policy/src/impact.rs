@@ -38,6 +38,10 @@ pub struct Guard {
     /// Service id; `None` protects the whole site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// The opposite rule: `who` must always be able to reach it. Checked before
+    /// a policy goes on trial, and tried on the network during it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 struct Subject {
@@ -221,7 +225,7 @@ fn site_denied(c: &Compiled, s: &Subject, site: &str) -> bool {
 /// a deny rule covers the whole site.
 pub fn violations(c: &Compiled, guards: &[Guard]) -> Vec<String> {
     let mut out = vec![];
-    for g in guards {
+    for g in guards.iter().filter(|g| !g.always) {
         let mut who = subjects(c);
         who.push(Subject {
             name: describe_principal(&c.policy, &g.who),
@@ -270,6 +274,128 @@ pub fn violations(c: &Compiled, guards: &[Guard]) -> Vec<String> {
             }
         }
         out.extend(hits);
+    }
+    out
+}
+
+/// A device and a service it must be able to connect to.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Path {
+    pub node: String,
+    pub service: String,
+}
+
+#[derive(Debug, Default)]
+pub struct MustReach {
+    /// Paths that survive on paper, to be tried on the network.
+    pub paths: Vec<Path>,
+    /// Service id and why a path to it would be lost.
+    pub lost: Vec<(String, String)>,
+}
+
+fn reaches(c: &Compiled, node: &str, service: &str) -> bool {
+    c.policy
+        .services
+        .iter()
+        .find(|s| s.id == service)
+        .is_some_and(|s| {
+            c.decide_for(node, Action::Connect, &c.service_target(s))
+                .allow
+        })
+}
+
+/// What must stay reachable, and whether `new` and the fallback from it both
+/// keep it. A mistake in a rule cannot be undone by a trial, because the
+/// fallback never gives back what was taken, so it has to be caught here.
+///
+/// The paths are every `always` guard, and every TCP service `me` (the device
+/// signing) can reach under `kept`.
+pub fn must_reach(
+    kept: &Compiled,
+    new: &Compiled,
+    fallback: &Compiled,
+    guards: &[Guard],
+    me: Option<&str>,
+) -> MustReach {
+    let mut wanted = BTreeSet::new();
+    let mut out = MustReach::default();
+    if let Some(me) = me {
+        for s in &kept.policy.services {
+            if s.proto == Proto::Tcp && reaches(kept, me, &s.id) {
+                wanted.insert(Path {
+                    node: me.into(),
+                    service: s.id.clone(),
+                });
+            }
+        }
+    }
+    for g in guards.iter().filter(|g| g.always) {
+        let holders = |c: &Compiled| -> Vec<String> {
+            c.nodes
+                .values()
+                .filter(|n| crate::rules::principals(n).contains(&g.who))
+                .map(|n| n.id.clone())
+                .collect()
+        };
+        let matching = |c: &Compiled| -> Vec<String> {
+            c.policy
+                .services
+                .iter()
+                .filter(|s| {
+                    s.proto == Proto::Tcp
+                        && s.site == g.site
+                        && g.service.as_ref().is_none_or(|id| &s.id == id)
+                })
+                .map(|s| s.id.clone())
+                .collect()
+        };
+        let (now, then) = (holders(new), holders(kept));
+        let services = matching(new);
+        for service in matching(kept) {
+            if !services.contains(&service) {
+                out.lost.push((
+                    service,
+                    format!("guard {}: the service would be gone", g.id),
+                ));
+            }
+        }
+        for service in services {
+            if now.is_empty() && !then.is_empty() {
+                out.lost.push((
+                    service.clone(),
+                    format!("guard {}: it would apply to no device", g.id),
+                ));
+            }
+            for node in &now {
+                wanted.insert(Path {
+                    node: node.clone(),
+                    service: service.clone(),
+                });
+            }
+        }
+    }
+    for path in wanted {
+        let name = new
+            .nodes
+            .get(&path.node)
+            .or_else(|| kept.nodes.get(&path.node))
+            .map_or(path.node.as_str(), |n| n.name.as_str())
+            .to_string();
+        if !reaches(new, &path.node, &path.service) {
+            out.lost.push((
+                path.service.clone(),
+                format!("{name} could no longer connect"),
+            ));
+        } else if reaches(kept, &path.node, &path.service)
+            && !reaches(fallback, &path.node, &path.service)
+        {
+            out.lost.push((
+                path.service.clone(),
+                format!("{name} could not connect if the change were dropped"),
+            ));
+        } else {
+            out.paths.push(path);
+        }
     }
     out
 }

@@ -99,6 +99,24 @@ impl SignedPolicy {
         self.base = Some(Box::new(base));
     }
 
+    /// Drop what anyone passing this along could have added: verdicts that do
+    /// not verify or judge something else, and repeats. At most one `keep` and
+    /// one `drop` remain.
+    pub fn prune_verdicts(&mut self, bundle: &TrustBundle) {
+        if let Some(base) = &mut self.base {
+            base.base = None;
+            base.verdicts.clear();
+        }
+        let subject = self.trial_subject();
+        let mut seen = [false; 2];
+        self.verdicts.retain(|v| match v.verify(bundle) {
+            Ok(v) if v.policy == subject => {
+                !std::mem::replace(&mut seen[usize::from(v.keep)], true)
+            }
+            _ => false,
+        });
+    }
+
     /// Keep every verdict either copy has. A copy without a `drop` must not be
     /// able to make a node forget it.
     pub fn merge_verdicts(&mut self, held: &SignedPolicy) {

@@ -383,6 +383,15 @@ fn verdicts_for_something_else_are_ignored() {
         .unwrap()
         .payload;
     sp.verdicts.push(edited);
+    let mut pruned = sp.clone();
+    pruned.prune_verdicts(&net.secrets.bundle());
+    assert!(pruned.verdicts.is_empty(), "junk was kept");
+    let mut real = sp.clone();
+    net.verdict(&mut real, true);
+    net.verdict(&mut real, true);
+    net.verdict(&mut real, false);
+    real.prune_verdicts(&net.secrets.bundle());
+    assert_eq!(real.verdicts.len(), 2, "one keep and one drop");
     let c = net.accept(&sp, 1_050).unwrap();
     assert_eq!(c.trial.unwrap().status, TrialStatus::OnTrial);
 }
@@ -438,4 +447,79 @@ fn lan_rules_intersect_by_prefix_and_port() {
     assert_eq!(intersect(&narrow, &other)[0].ports, vec![(650, 700)]);
     let udp = [rule("198.19.1.0/24", Some(Proto::Udp), &[])];
     assert!(intersect(&narrow, &udp).is_empty());
+}
+
+#[test]
+fn must_reach_is_checked_on_paper() {
+    use crate::impact::{must_reach, Guard};
+    let c = |p: &Policy| Compiled::from_policy(p.clone(), &[], 1_100);
+    let base = two_site_policy("t");
+    let guard = Guard {
+        id: "guard1".into(),
+        who: Principal::Group("operators".into()),
+        site: WORKSHOP.into(),
+        service: Some("svc-workshop-printer".into()),
+        always: true,
+    };
+    let check = |new: &Policy, me: Option<&str>| {
+        must_reach(
+            &c(&base),
+            &c(new),
+            &c(&base),
+            std::slice::from_ref(&guard),
+            me,
+        )
+    };
+    let same = check(&base, Some("n-laptop"));
+    assert!(same.lost.is_empty());
+    assert_eq!(same.paths.len(), 1);
+    assert_eq!(same.paths[0].node, "n-laptop");
+
+    let mut no_rule = base.clone();
+    no_rule.grants.retain(|g| g.id != "g-conn-w");
+    assert_eq!(check(&no_rule, None).lost[0].0, "svc-workshop-printer");
+    assert!(!check(&no_rule, Some("n-laptop")).lost.is_empty());
+
+    // Taking the last device out of the group loses the rule as well.
+    let mut no_group = base.clone();
+    no_group.nodes[2].groups.clear();
+    assert!(check(&no_group, None).lost[0].1.contains("no device"));
+
+    let mut gone = base.clone();
+    gone.services.remove(0);
+    gone.grants
+        .retain(|g| g.resource.service.as_deref() != Some("svc-workshop-printer"));
+    assert!(check(&gone, None).lost[0].1.contains("gone"));
+}
+
+/// `cargo test -p outsy-policy --release -- --ignored --nocapture`: what a
+/// trial costs at a thousand devices.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn a_thousand_nodes() {
+    let mut base = two_site_policy("t");
+    for i in 0..1_000u32 {
+        let mut n = node(
+            &format!("n-{i:020}"),
+            &format!("device-{i}"),
+            Role::Roaming,
+            None,
+            1,
+            &["operators"],
+        );
+        n.overlay_v4 = std::net::Ipv4Addr::from(0xC612_0100 + i);
+        n.overlay_v6 = std::net::Ipv6Addr::from(0xfd5a_1111_2222_u128 << 80 | u128::from(i + 100));
+        base.nodes.push(n);
+    }
+    let mut new = base.clone();
+    new.generation += 1;
+    let net = Net::new(&base);
+    let plain = serde_json::to_vec(&net.base).unwrap().len();
+    let sp = net.on_trial(&new, 1_100);
+    let trial = serde_json::to_vec(&sp).unwrap().len();
+    let started = std::time::Instant::now();
+    let c = net.accept(&sp, 1_050).unwrap();
+    let accept = started.elapsed();
+    assert!(c.fallback().is_some());
+    println!("1,003 nodes: plain {plain} bytes, on trial {trial} bytes, accepted in {accept:?}");
 }

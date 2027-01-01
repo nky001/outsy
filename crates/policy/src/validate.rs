@@ -45,7 +45,9 @@ pub fn validate(p: &Policy, now: u64) -> Vec<Issue> {
     }
     let _ = now;
     if let Some(t) = &p.trial {
-        if t.confirm_by <= p.issued_at || t.confirm_by - p.issued_at > MAX_TRIAL_SECS {
+        // An operator's later policy carries the same deadline, which may by
+        // then be behind its own `issued_at`.
+        if t.confirm_by > p.issued_at.saturating_add(MAX_TRIAL_SECS) {
             bad(
                 "trial.confirm_by".into(),
                 "must be within a day after issued_at".into(),

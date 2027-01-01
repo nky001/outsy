@@ -82,6 +82,7 @@ The signing key never leaves your machine. The coordinator only hands out rules 
 | A laptop is stolen | `outsy revoke laptop`, then sign and publish. A later rollback never lets it back in. |
 | The coordinator goes down | Nodes keep working until their policy lease ends, 24 hours by default, then stop forwarding. |
 | The relay is compromised | It holds no keys to the traffic passing through it. |
+| A change cuts something off | Publish it with `--confirm`: unless the connections that worked still work, nodes go back by themselves. |
 | A rule change was a mistake | `outsy policy history`, then `outsy policy rollback <generation>`. |
 | Someone moves the system clock | Temporary access still ends on time. |
 </details>
@@ -94,10 +95,26 @@ The signing key never leaves your machine. The coordinator only hands out rules 
 | Watch a node live | `outsy status --watch` |
 | Give a contractor two hours | `outsy grant add --to group:contractors --action connect --site home --service printer --for 2h` |
 | Review who can reach what | `outsy policy access` |
-| Apply changes | `outsy policy sign --out policy.signed.json`, then `outsy policy publish policy.signed.json --control <server>:7444` |
+| Apply changes, going back if they cut something off | `outsy policy publish --confirm 2m --control <server>:7444` |
+| Apply changes without a trial | `outsy policy sign --out policy.signed.json`, then `outsy policy publish policy.signed.json --control <server>:7444` |
 | Check an installation | `outsy doctor` |
 
 Every command accepts `--json`, and exit codes are stable.
+</details>
+
+<details>
+<summary><b>Changing the network without locking yourself out</b></summary>
+
+```sh
+outsy guard add --always group:admins --site home --service ssh
+outsy policy publish --confirm 2m --control server.example:7444
+```
+
+Before anything is published, the devices named try their connections, and only those that work now are counted. The policy is then in force on trial. The devices try again: if every counted connection still works, the command signs `keep`. If one fails, or a device does not answer, it signs `drop`. With no verdict in time, every node goes back on its own clock, even with the coordinator gone.
+
+Going back never returns access the change took away. A node on the fallback allows only what both the old and the new policy allow: a removed rule, group or device stays removed. Only where things are (addresses, sites, services, the coordinator's address) returns to how it was. Because a mistake in a rule cannot be undone this way, it is caught before signing: a change that takes a `--always` path away, or one this machine's own connections rely on, is refused unless you name it with `--lose site/service`.
+
+The command never prompts, so a script or an AI agent can run it. Exit code 0 is kept, 19 is dropped, 20 means it still needs `outsy policy keep` or `drop`, and `--json` prints the outcome. `outsy policy status` shows a trial in progress.
 </details>
 
 <details>
@@ -176,6 +193,7 @@ Four TCP streams for six seconds between isolated networks on one laptop. This c
 
 - A redeemed invite makes a device a member for 7 days. It stays one after that only once a policy lists it: the coordinator does so itself with an operator key, or you run `outsy policy pull` and sign.
 - Upgrade every node before using operator keys, coordinator address lists or `outsy policy pull`. Older versions refuse policies that carry them.
+- A trial tests only TCP services, from member devices, and needs the coordinator. It does not test what LAN devices behind a gateway can reach. Every member must run a version with trials: one publish is refused otherwise. While a trial is open, or after one is dropped, an operator key can revoke but not add.
 - A join token holds the invite secret and the root it trusts. Send it the way you would send a password.
 - In `outsyd`, automatic path choice: the daemon tries configured addresses and those the coordinator knows (it asks the peer to open its NAT) all at once, then the relay. A session on the relay moves to a direct path once one answers, and open connections stay up across the move. `outsy-sdk` sessions stay on the path they started on. A NAT that changes ports for every destination always needs the relay.
 - `outsy-relay --tcp` accepts any TCP connection and passes it to the member it names. Members still authenticate each other end to end.

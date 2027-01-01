@@ -27,17 +27,22 @@ const DIRECT_PATIENCE: Duration = Duration::from_secs(3);
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "req", rename_all = "snake_case")]
 pub enum PeerReq {
-    /// Send me your policy if it is newer than `have`.
+    /// Send me your policy if it is newer than `have`, or carries more
+    /// verdicts on its trial.
     Policy {
         have: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         have_root: Option<u64>,
+        #[serde(default)]
+        have_verdicts: usize,
     },
     /// "I have a newer policy": prompts the receiver to pull.
     Hint {
         generation: u64,
         #[serde(default)]
         root: u64,
+        #[serde(default)]
+        verdicts: usize,
     },
     /// Bounded reachability probe of a service in the receiver's site.
     Probe { service: String },
@@ -229,19 +234,29 @@ async fn handle_req(
         };
     }
     match req {
-        PeerReq::Policy { have, have_root } => {
+        PeerReq::Policy {
+            have,
+            have_root,
+            have_verdicts,
+        } => {
             let signed = sh.signed.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let c = sh.policy();
             let ours = (c.root_generation, c.policy.generation);
             let theirs = (have_root.unwrap_or(c.root_generation), have);
+            let more = ours == theirs && verdicts_held(sh) > have_verdicts;
             PeerResp::Policy {
-                signed: if ours > theirs { signed } else { None },
+                signed: if ours > theirs || more { signed } else { None },
             }
         }
-        PeerReq::Hint { generation, root } => {
+        PeerReq::Hint {
+            generation,
+            root,
+            verdicts,
+        } => {
             let c = sh.policy();
             let root = if root == 0 { c.root_generation } else { root };
-            if (root, generation) > (c.root_generation, c.policy.generation) {
+            let theirs = (root, generation, verdicts);
+            if theirs > (c.root_generation, c.policy.generation, verdicts_held(sh)) {
                 tokio::spawn(pull_policy(sh.clone(), conn.clone()));
             }
             PeerResp::Ack
@@ -302,11 +317,20 @@ async fn handle_req(
     }
 }
 
+fn verdicts_held(sh: &Shared) -> usize {
+    sh.signed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |s| s.verdicts.len())
+}
+
 pub async fn pull_policy(sh: Arc<Shared>, conn: quinn::Connection) {
     let c = sh.policy();
     let ask = PeerReq::Policy {
         have: c.policy.generation,
         have_root: Some(c.root_generation),
+        have_verdicts: verdicts_held(&sh),
     };
     let r: Result<PeerResp, _> = ctl::call(&conn, &ask).await;
     if let Ok(PeerResp::Policy { signed: Some(sp) }) = r {
@@ -333,8 +357,13 @@ pub async fn announce(sh: &Arc<Shared>) {
         .collect();
     for pc in conns {
         let c = pc.conn.clone();
+        let hint = PeerReq::Hint {
+            generation,
+            root,
+            verdicts: verdicts_held(sh),
+        };
         tokio::spawn(async move {
-            let _: Result<PeerResp, _> = ctl::call(&c, &PeerReq::Hint { generation, root }).await;
+            let _: Result<PeerResp, _> = ctl::call(&c, &hint).await;
         });
     }
 }

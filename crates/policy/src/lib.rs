@@ -10,7 +10,7 @@ mod validate;
 pub use clock::{boottime_secs, wall_secs, Lease};
 pub mod fixture;
 pub use rules::LanRule;
-pub use trial::{TrialState, TrialStatus};
+pub use trial::{trial_refusal, TrialState, TrialStatus};
 pub use validate::{validate, Issue, MAX_TRIAL_CHECKS, MAX_TRIAL_SECS};
 
 use ipnet::{IpNet, Ipv4Net};
@@ -149,6 +149,33 @@ impl Compiled {
                     .join("; "),
             ));
         }
+        Self::build(p, root, signed, bundle, now)
+    }
+
+    /// The signed policy as it stands at `now`, trial and verdicts applied,
+    /// without asking whether it is fresh or still valid. For a holder that
+    /// serves policy and enforces no traffic.
+    pub fn resolve(
+        signed: &SignedPolicy,
+        bundle: &TrustBundle,
+        now: u64,
+    ) -> Result<Compiled, Reject> {
+        let p = signed
+            .verify(bundle)
+            .map_err(|e| Reject::new(Code::AuthFailed, e.to_string()))?;
+        let root = signed
+            .root_generation(bundle)
+            .map_err(|e| Reject::new(Code::AuthFailed, e.to_string()))?;
+        Self::build(p, root, signed, bundle, now)
+    }
+
+    fn build(
+        p: Policy,
+        root: u64,
+        signed: &SignedPolicy,
+        bundle: &TrustBundle,
+        now: u64,
+    ) -> Result<Compiled, Reject> {
         let trial = p.trial.clone();
         let mut c = Self::from_policy(p, &signed.memberships, now);
         c.digest = signed.digest();

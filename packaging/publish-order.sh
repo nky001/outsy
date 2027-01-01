@@ -11,7 +11,8 @@ ORDER=$(cargo metadata --format-version 1 --no-deps | python3 -c '
 import json, sys
 m = json.load(sys.stdin)
 pk = {p["name"]: p for p in m["packages"] if p.get("publish") != []}
-deps = {n: sorted(d["name"] for d in p["dependencies"] if d["name"] in pk and d.get("kind") != "dev") for n, p in pk.items()}
+# A dev-dependency that names a version has to be on crates.io first too.
+deps = {n: sorted({d["name"] for d in p["dependencies"] if d["name"] in pk and (d.get("kind") != "dev" or d["req"] != "*")}) for n, p in pk.items()}
 done, out = set(), []
 while len(out) < len(pk):
     ready = sorted(n for n in pk if n not in done and all(d in done for d in deps[n]))

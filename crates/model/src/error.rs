@@ -40,6 +40,10 @@ pub enum Code {
     Invalid,
     /// Operation needs privileges, hardware or infrastructure not available.
     Unsupported,
+    /// A policy on trial was dropped: a connection that worked stopped working.
+    TrialDropped,
+    /// A policy on trial still needs `keep` or `drop`.
+    TrialUndecided,
 }
 
 impl Code {
@@ -62,6 +66,8 @@ impl Code {
             Code::Stale => "stale",
             Code::Invalid => "invalid",
             Code::Unsupported => "unsupported",
+            Code::TrialDropped => "trial_dropped",
+            Code::TrialUndecided => "trial_undecided",
         }
     }
 
@@ -81,6 +87,8 @@ impl Code {
             Code::DnsMismatch => 16,
             Code::IdentityMismatch | Code::AuthFailed => 17,
             Code::Unsupported => 18,
+            Code::TrialDropped => 19,
+            Code::TrialUndecided => 20,
         }
     }
 }

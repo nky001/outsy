@@ -883,6 +883,7 @@ dependencies = [
  "outsy-model",
  "outsy-node",
  "outsy-policy",
+ "outsy-sdk",
  "outsy-transport",
  "outsy-trust",
  "serde_json",

@@ -15,27 +15,50 @@ pub fn load_bundle(path: &Path) -> TrustBundle {
 }
 
 pub fn call(bundle: &TrustBundle, addr: SocketAddr, server_name: &str, req: &CtlReq) -> CtlResp {
+    try_call(bundle, addr, server_name, req).unwrap_or_else(|(code, e)| fail(code, &e))
+}
+
+/// Like [`call`], leaving a caller that can wait to decide what a failure means.
+pub fn try_call(
+    bundle: &TrustBundle,
+    addr: SocketAddr,
+    server_name: &str,
+    req: &CtlReq,
+) -> Result<CtlResp, (Code, String)> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap_or_else(|e| fail(Code::Unsupported, &e.to_string()));
+        .map_err(|e| (Code::Unsupported, e.to_string()))?;
     rt.block_on(async {
-        let root = bundle.root_der().unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));
+        let root = bundle.root_der().map_err(|e| (Code::Invalid, e.to_string()))?;
         // A hybrid coordinator certificate is checked with ML-DSA too.
         let pq = bundle.pq_signer.as_deref().and_then(|k| {
-            outsy_transport::PqTrust::from_hex(k, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            outsy_transport::PqTrust::from_hex(
+                k,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
         });
-        let cfg = enroll_client_pq(&root, pq, &Tuning::default()).unwrap_or_else(|e| fail(Code::AuthFailed, &e.to_string()));
-        let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().unwrap_or_else(|_| fail(Code::Invalid, "bind"));
-        let ep = outsy_transport::endpoint(bind, None, Some(cfg)).unwrap_or_else(|e| fail(Code::Unsupported, &e.to_string()));
-        let connecting = ep.connect(addr, server_name).unwrap_or_else(|e| fail(Code::ControlUnreachable, &e.to_string()));
+        let cfg = enroll_client_pq(&root, pq, &Tuning::default())
+            .map_err(|e| (Code::AuthFailed, e.to_string()))?;
+        let bind: SocketAddr = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        }
+        .parse()
+        .map_err(|_| (Code::Invalid, "bind address".to_string()))?;
+        let ep = outsy_transport::endpoint(bind, None, Some(cfg))
+            .map_err(|e| (Code::Unsupported, e.to_string()))?;
+        let connecting = ep
+            .connect(addr, server_name)
+            .map_err(|e| (Code::ControlUnreachable, e.to_string()))?;
         let conn = match tokio::time::timeout(std::time::Duration::from_secs(8), connecting).await {
             Ok(Ok(c)) => c,
-            Ok(Err(e)) => fail(Code::ControlUnreachable, &format!("coordinator {addr}: {e} (is the fingerprint/trust bundle right, and is outsy-control running?)")),
-            Err(_) => fail(Code::ControlUnreachable, &format!("coordinator {addr} did not answer within 8s")),
+            Ok(Err(e)) => return Err((Code::ControlUnreachable, format!("coordinator {addr}: {e} (is the fingerprint/trust bundle right, and is outsy-control running?)"))),
+            Err(_) => return Err((Code::ControlUnreachable, format!("coordinator {addr} did not answer within 8s"))),
         };
         let r: Result<CtlResp, _> = ctl::call(&conn, req).await;
         conn.close(0u32.into(), b"done");
-        r.unwrap_or_else(|e| fail(Code::ControlUnreachable, &e.to_string()))
+        r.map_err(|e| (Code::ControlUnreachable, e.to_string()))
     })
 }

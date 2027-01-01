@@ -19,12 +19,14 @@
 //! # Ok(()) }
 //! ```
 
-use crate::{Authorizer, Class, Config, Incoming, Node, PolicyAuthorizer, Session};
-use outsy_model::{Code, ALPN_CONTROL, ALPN_RELAY};
+use crate::{Authorizer, Class, Config, FlowSpec, Incoming, Node, PolicyAuthorizer, Session};
+use outsy_model::{
+    CheckResult, Code, TrialCheck, TrialReport, ALPN_CONTROL, ALPN_RELAY, HOST_CHECK,
+};
 use outsy_node::ctlproto::{CtlReq, CtlResp, RelayReq, RelayResp};
 use outsy_node::state::{clock_note, write_atomic};
 use outsy_node::Store;
-use outsy_policy::{wall_secs, Compiled};
+use outsy_policy::{wall_secs, Compiled, TrialStatus};
 use outsy_transport::{ctl, enroll_client, quinn, service_client, Identity, Tuning};
 use outsy_trust::{DeviceKey, InviteSecret, JoinToken};
 use serde::{Deserialize, Serialize};
@@ -204,6 +206,8 @@ struct Shared {
     serving: AtomicBool,
     /// Set while the policy requires ML-DSA device authentication.
     pq_required: Arc<AtomicBool>,
+    /// The trial whose connections were last tried.
+    checked: Mutex<String>,
 }
 
 impl Shared {
@@ -249,6 +253,128 @@ impl Drop for Member {
             t.abort();
         }
         self.node.close();
+    }
+}
+
+/// How long a trial's connections are retried.
+const CHECK_SECS: u64 = 20;
+
+fn id_of(shared: &Shared, peer: &str) -> Result<String, MemberError> {
+    shared
+        .policy()
+        .nodes
+        .values()
+        .find(|n| n.id == peer || n.name == peer)
+        .map(|n| n.id.clone())
+        .ok_or_else(|| MemberError::Refused(format!("no member '{peer}'")))
+}
+
+async fn route_to(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    peer: &str,
+) -> Result<(Session, Route), MemberError> {
+    let id = id_of(shared, peer)?;
+    let mut tried = Vec::new();
+    match find(node, shared, &id).await {
+        Ok(candidates) => {
+            // The last is the address the coordinator saw.
+            let seen = candidates.len().saturating_sub(1);
+            let mut attempts = tokio::task::JoinSet::new();
+            for (i, addr) in candidates.into_iter().enumerate() {
+                let (node, id) = (node.clone(), id.clone());
+                attempts.spawn(async move { (i, addr, node.connect(addr, &id).await) });
+            }
+            let deadline = tokio::time::Instant::now() + DIRECT_PATIENCE;
+            while let Ok(Some(done)) = tokio::time::timeout_at(deadline, attempts.join_next()).await
+            {
+                match done {
+                    Ok((i, _, Ok(session))) => {
+                        // One candidate only: it listens on the address seen.
+                        let route = if i < seen || seen == 0 {
+                            Route::Direct
+                        } else {
+                            Route::Punched
+                        };
+                        return Ok((session, route));
+                    }
+                    Ok((_, addr, Err(e))) => tried.push(format!("{addr}: {e}")),
+                    Err(e) => tried.push(e.to_string()),
+                }
+            }
+            tried.push("no direct answer".into());
+        }
+        Err(e) => tried.push(e.to_string()),
+    }
+    let Some(relay) = shared.relay.clone() else {
+        return Err(MemberError::Refused(format!(
+            "cannot reach {peer} and no relay is configured ({})",
+            tried.join("; ")
+        )));
+    };
+    match through_relay(node, shared, &relay, &id).await {
+        Ok(s) => return Ok((s, Route::Relayed)),
+        Err(e) => tried.push(format!("relay: {e}")),
+    }
+    if let Some(tcp) = &relay.tcp {
+        match over_tcp(node, tcp, &id).await {
+            Ok(s) => return Ok((s, Route::Tcp)),
+            Err(e) => tried.push(format!("tcp: {e}")),
+        }
+    }
+    Err(MemberError::Refused(format!(
+        "cannot reach {peer}: {}",
+        tried.join("; ")
+    )))
+}
+
+async fn through_relay(
+    node: &Node,
+    shared: &Shared,
+    relay: &RelayAt,
+    id: &str,
+) -> Result<Session, MemberError> {
+    let conn = relay_connection(node, shared, relay).await?;
+    let reply: RelayResp = ctl::call(&conn, &RelayReq::Resolve { node: id.into() })
+        .await
+        .map_err(coordinator)?;
+    let port = match reply {
+        RelayResp::Port { port: Some(p) } => p,
+        _ => return Err(MemberError::Refused("the peer is not on the relay".into())),
+    };
+    let via = SocketAddr::new(conn.remote_address().ip(), port);
+    let session = tokio::time::timeout(CONTROL_TIMEOUT, node.connect(via, id))
+        .await
+        .map_err(|_| coordinator("timed out"))??;
+    conn.close(0u32.into(), b"done");
+    Ok(session)
+}
+
+async fn over_tcp(node: &Node, server: &str, id: &str) -> Result<Session, MemberError> {
+    let server = server.to_string();
+    let addr = resolve(std::iter::once(&server))
+        .await
+        .first()
+        .copied()
+        .ok_or_else(|| coordinator("cannot resolve the relay"))?;
+    let (local, carrier) = tokio::time::timeout(CONTROL_TIMEOUT, crate::tcp::dial_node(addr, id))
+        .await
+        .map_err(|_| coordinator("timed out"))?
+        .map_err(coordinator)?;
+    match node.connect(local, id).await {
+        Ok(session) => {
+            let conn = session.connection().clone();
+            tokio::spawn(async move {
+                conn.closed().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                carrier.abort();
+            });
+            Ok(session)
+        }
+        Err(e) => {
+            carrier.abort();
+            Err(e.into())
+        }
     }
 }
 
@@ -450,6 +576,7 @@ impl Member {
             sessions: Default::default(),
             serving: AtomicBool::new(false),
             pq_required,
+            checked: Default::default(),
         });
         let admit: outsy_transport::Admit = {
             let shared = shared.clone();
@@ -469,6 +596,7 @@ impl Member {
         )?);
         let mut tasks = vec![
             tokio::spawn(follow_loop(node.clone(), shared.clone())),
+            tokio::spawn(clock_loop(node.clone(), shared.clone())),
             tokio::spawn(renew_loop(
                 node.clone(),
                 shared.clone(),
@@ -487,6 +615,7 @@ impl Member {
                 Arc::new(move || render_metrics(&node, &shared)),
             )));
         }
+        check_trial(&node, &shared, &shared.policy());
         Ok(Member {
             node,
             shared,
@@ -512,13 +641,7 @@ impl Member {
     }
 
     fn id_of(&self, peer: &str) -> Result<String, MemberError> {
-        self.shared
-            .policy()
-            .nodes
-            .values()
-            .find(|n| n.id == peer || n.name == peer)
-            .map(|n| n.id.clone())
-            .ok_or_else(|| MemberError::Refused(format!("no member '{peer}'")))
+        id_of(&self.shared, peer)
     }
 
     /// Connect to a member by name or node id at a known address.
@@ -529,7 +652,7 @@ impl Member {
     /// Connect to a member wherever it is: its own addresses, then through
     /// both NATs, then the relay, then TCP.
     pub async fn connect(&self, peer: &str) -> Result<(Session, Route), MemberError> {
-        let (session, route) = self.route_to(peer).await?;
+        let (session, route) = route_to(&self.node, &self.shared, peer).await?;
         self.shared.routes[route as usize].fetch_add(1, Ordering::Relaxed);
         Ok((session, route))
     }
@@ -593,108 +716,6 @@ impl Member {
     /// the Prometheus text format.
     pub fn metrics(&self) -> String {
         render_metrics(&self.node, &self.shared)
-    }
-
-    async fn route_to(&self, peer: &str) -> Result<(Session, Route), MemberError> {
-        let id = self.id_of(peer)?;
-        let mut tried = Vec::new();
-        match find(&self.node, &self.shared, &id).await {
-            Ok(candidates) => {
-                // The last is the address the coordinator saw.
-                let seen = candidates.len().saturating_sub(1);
-                let mut attempts = tokio::task::JoinSet::new();
-                for (i, addr) in candidates.into_iter().enumerate() {
-                    let (node, id) = (self.node.clone(), id.clone());
-                    attempts.spawn(async move { (i, addr, node.connect(addr, &id).await) });
-                }
-                let deadline = tokio::time::Instant::now() + DIRECT_PATIENCE;
-                while let Ok(Some(done)) =
-                    tokio::time::timeout_at(deadline, attempts.join_next()).await
-                {
-                    match done {
-                        Ok((i, _, Ok(session))) => {
-                            // One candidate only: it listens on the address seen.
-                            let route = if i < seen || seen == 0 {
-                                Route::Direct
-                            } else {
-                                Route::Punched
-                            };
-                            return Ok((session, route));
-                        }
-                        Ok((_, addr, Err(e))) => tried.push(format!("{addr}: {e}")),
-                        Err(e) => tried.push(e.to_string()),
-                    }
-                }
-                tried.push("no direct answer".into());
-            }
-            Err(e) => tried.push(e.to_string()),
-        }
-        let Some(relay) = self.shared.relay.clone() else {
-            return Err(MemberError::Refused(format!(
-                "cannot reach {peer} and no relay is configured ({})",
-                tried.join("; ")
-            )));
-        };
-        match self.through_relay(&relay, &id).await {
-            Ok(s) => return Ok((s, Route::Relayed)),
-            Err(e) => tried.push(format!("relay: {e}")),
-        }
-        if let Some(tcp) = &relay.tcp {
-            match self.over_tcp(tcp, &id).await {
-                Ok(s) => return Ok((s, Route::Tcp)),
-                Err(e) => tried.push(format!("tcp: {e}")),
-            }
-        }
-        Err(MemberError::Refused(format!(
-            "cannot reach {peer}: {}",
-            tried.join("; ")
-        )))
-    }
-
-    async fn through_relay(&self, relay: &RelayAt, id: &str) -> Result<Session, MemberError> {
-        let conn = relay_connection(&self.node, &self.shared, relay).await?;
-        let reply: RelayResp = ctl::call(&conn, &RelayReq::Resolve { node: id.into() })
-            .await
-            .map_err(coordinator)?;
-        let port = match reply {
-            RelayResp::Port { port: Some(p) } => p,
-            _ => return Err(MemberError::Refused("the peer is not on the relay".into())),
-        };
-        let via = SocketAddr::new(conn.remote_address().ip(), port);
-        let session = tokio::time::timeout(CONTROL_TIMEOUT, self.node.connect(via, id))
-            .await
-            .map_err(|_| coordinator("timed out"))??;
-        conn.close(0u32.into(), b"done");
-        Ok(session)
-    }
-
-    async fn over_tcp(&self, server: &str, id: &str) -> Result<Session, MemberError> {
-        let server = server.to_string();
-        let addr = resolve(std::iter::once(&server))
-            .await
-            .first()
-            .copied()
-            .ok_or_else(|| coordinator("cannot resolve the relay"))?;
-        let (local, carrier) =
-            tokio::time::timeout(CONTROL_TIMEOUT, crate::tcp::dial_node(addr, id))
-                .await
-                .map_err(|_| coordinator("timed out"))?
-                .map_err(coordinator)?;
-        match self.node.connect(local, id).await {
-            Ok(session) => {
-                let conn = session.connection().clone();
-                tokio::spawn(async move {
-                    conn.closed().await;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    carrier.abort();
-                });
-                Ok(session)
-            }
-            Err(e) => {
-                carrier.abort();
-                Err(e.into())
-            }
-        }
     }
 
     pub async fn accept(&self) -> Option<Session> {
@@ -904,7 +925,7 @@ async fn relay_loop(node: Arc<Node>, shared: Arc<Shared>) {
 }
 
 /// Install a pushed policy and act on what it changed.
-fn install(node: &Node, shared: &Shared, signed: &outsy_trust::SignedPolicy) {
+fn install(node: &Arc<Node>, shared: &Arc<Shared>, signed: &outsy_trust::SignedPolicy) {
     let before = shared.policy();
     let next = match shared.store.accept_policy(signed) {
         Ok(c) => Arc::new(c),
@@ -915,6 +936,34 @@ fn install(node: &Node, shared: &Shared, signed: &outsy_trust::SignedPolicy) {
             tracing::warn!("service grants not updated: {e}");
         }
     }
+    let on_trial = next.trial.is_some();
+    switched(node, shared, before, next);
+    if on_trial {
+        tokio::spawn(confirm_held(node.clone(), shared.clone()));
+    }
+}
+
+/// Tell the coordinator what is now held, so it can name the members a change
+/// has not reached. Reconnecting says it again.
+async fn confirm_held(node: Arc<Node>, shared: Arc<Shared>) {
+    let Ok(conn) = control_connection(&node, &shared).await else {
+        return;
+    };
+    let c = shared.policy();
+    let signed = shared.store.load_signed();
+    let request = CtlReq::Policy {
+        have_generation: c.policy.generation,
+        have_memberships: signed.as_ref().map_or(0, |s| s.memberships.len()),
+        have_root: Some(c.root_generation),
+        have_verdicts: signed.as_ref().map_or(0, |s| s.verdicts.len()),
+        trials: true,
+    };
+    let _: Result<CtlResp, _> = ctl::call(&conn, &request).await;
+    conn.close(0u32.into(), b"done");
+}
+
+/// Move to `next`, whether it arrived or came due.
+fn switched(node: &Arc<Node>, shared: &Arc<Shared>, before: Arc<Compiled>, next: Arc<Compiled>) {
     *shared.policy.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
     node.retain_peers(|id| next.is_member(id));
     let pq_required = next.policy.min_profile.requires_pq_auth();
@@ -947,9 +996,164 @@ fn install(node: &Node, shared: &Shared, signed: &outsy_trust::SignedPolicy) {
         node.retain_peers(|_| false);
         let _ = shared.events.send(Event::Revoked);
     }
+    if let Some(t) = &next.trial {
+        if t.status == TrialStatus::Reverted {
+            if let Err(e) = shared.store.mark_reverted(&t.subject) {
+                tracing::warn!("could not record that the trial was given up: {e}");
+            }
+        }
+    }
+    check_trial(node, shared, &next);
 }
 
-async fn follow(node: &Node, shared: &Shared) -> Result<(), MemberError> {
+/// Temporary grants and an unkept trial end on time, with or without news.
+async fn clock_loop(node: Arc<Node>, shared: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = shared.policy();
+        let now = wall_secs();
+        if before.next_deadline().is_none_or(|t| t > now) {
+            continue;
+        }
+        let mut next = (*before).clone();
+        if next.advance(now) {
+            switched(&node, &shared, before, Arc::new(next));
+        }
+    }
+}
+
+/// Try the connections an open trial names this member for, once.
+fn check_trial(node: &Arc<Node>, shared: &Arc<Shared>, c: &Arc<Compiled>) {
+    let Some(t) = c
+        .trial
+        .as_ref()
+        .filter(|t| t.status == TrialStatus::OnTrial)
+    else {
+        return;
+    };
+    {
+        let mut done = shared.checked.lock().unwrap_or_else(|e| e.into_inner());
+        if *done == t.subject {
+            return;
+        }
+        done.clone_from(&t.subject);
+    }
+    // Leave the verdict time to travel.
+    let left = t.confirm_by.saturating_sub(wall_secs()).saturating_sub(15);
+    let window = Duration::from_secs(left.min(CHECK_SECS));
+    let (node, shared) = (node.clone(), shared.clone());
+    let (checks, subject) = (t.checks.clone(), t.subject.clone());
+    tokio::spawn(async move { check_and_report(node, shared, subject, checks, window).await });
+}
+
+/// Try this member's share of `checks` and tell the coordinator.
+async fn check_and_report(
+    node: Arc<Node>,
+    shared: Arc<Shared>,
+    about: String,
+    checks: Vec<TrialCheck>,
+    window: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut running = tokio::task::JoinSet::new();
+    for check in checks.iter().filter(|c| c.from == shared.node_id).cloned() {
+        let (node, shared) = (node.clone(), shared.clone());
+        running.spawn(async move {
+            let mut detail = "ran out of time".to_string();
+            let ok = tokio::time::timeout_at(deadline, async {
+                loop {
+                    match reach(&node, &shared, &check.service).await {
+                        Ok(()) => return,
+                        Err(e) => detail = e,
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .is_ok();
+            if ok {
+                detail.clear();
+            }
+            CheckResult {
+                service: check.service,
+                ok,
+                detail,
+            }
+        });
+    }
+    let mut results = running.join_all().await;
+    // A gateway has no host rules of its own here, but the trial still waits
+    // to hear that it took the policy.
+    if shared
+        .policy()
+        .policy
+        .trial_hosts(&checks)
+        .contains(shared.node_id.as_str())
+    {
+        results.push(CheckResult {
+            service: HOST_CHECK.into(),
+            ok: true,
+            detail: String::new(),
+        });
+    }
+    if results.is_empty() {
+        return;
+    }
+    if let Err(e) = send_report(&node, &shared, about, results).await {
+        shared.lost(format!("could not report on the trial: {e}"));
+    }
+}
+
+/// A new session to the site's gateway, and a flow it accepts for the service.
+async fn reach(node: &Arc<Node>, shared: &Arc<Shared>, service: &str) -> Result<(), String> {
+    let c = shared.policy();
+    let svc = c
+        .policy
+        .services
+        .iter()
+        .find(|s| s.id == service)
+        .ok_or("no such service")?;
+    let gateway = c
+        .policy
+        .gateway_of(&svc.site)
+        .ok_or("the site has no gateway")?;
+    let (session, _) = route_to(node, shared, &gateway.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    session
+        .open_flow(FlowSpec::interactive(&svc.name))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn send_report(
+    node: &Node,
+    shared: &Shared,
+    about: String,
+    checks: Vec<CheckResult>,
+) -> Result<(), MemberError> {
+    let (key_pem, _, _) = shared.store.identity().map_err(state)?;
+    let report = DeviceKey::from_pem(&key_pem)
+        .map_err(state)?
+        .sign_report(&TrialReport {
+            policy: about,
+            checks,
+        })
+        .map_err(state)?;
+    let conn = control_connection(node, shared).await?;
+    let reply: CtlResp = ctl::call(&conn, &CtlReq::Report { report })
+        .await
+        .map_err(coordinator)?;
+    conn.close(0u32.into(), b"done");
+    match reply {
+        CtlResp::Ok { .. } => Ok(()),
+        CtlResp::Err { code, message } => Err(MemberError::Refused(format!("{code}: {message}"))),
+        _ => Err(coordinator("unexpected answer")),
+    }
+}
+
+async fn follow(node: &Arc<Node>, shared: &Arc<Shared>) -> Result<(), MemberError> {
     let conn = control_connection(node, shared).await?;
     let c = shared.policy();
     let request = CtlReq::Watch {
@@ -959,6 +1163,8 @@ async fn follow(node: &Node, shared: &Shared) -> Result<(), MemberError> {
             .store
             .load_signed()
             .map_or(0, |s| s.memberships.len()),
+        have_verdicts: shared.store.load_signed().map_or(0, |s| s.verdicts.len()),
+        trials: true,
         candidates: local_candidate(node, conn.remote_address())
             .into_iter()
             .collect(),
@@ -981,6 +1187,18 @@ async fn follow(node: &Node, shared: &Shared) -> Result<(), MemberError> {
             CtlResp::Punch { to } => {
                 for addr in to.iter().filter_map(|a| a.parse().ok()) {
                     punch(node, shared, addr);
+                }
+            }
+            CtlResp::Probe { ask } => {
+                let bundle = shared.store.trust().map_err(state)?;
+                if let Ok(checks) = ask.verify(&bundle, wall_secs()) {
+                    tokio::spawn(check_and_report(
+                        node.clone(),
+                        shared.clone(),
+                        ask.id(),
+                        checks,
+                        Duration::from_secs(CHECK_SECS),
+                    ));
                 }
             }
             CtlResp::Err { code, message } => {

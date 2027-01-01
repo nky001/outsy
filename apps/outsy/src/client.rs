@@ -31,6 +31,17 @@ pub fn try_call(paths: &Paths, req: &Request) -> Option<Response> {
     serde_json::from_str(&out).ok()
 }
 
+/// This machine's node id, when a daemon here is a member.
+pub fn node_id(paths: &Paths) -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    match try_call(paths, &Request::Status)? {
+        Response::Status(s) => Some(s.node_id),
+        _ => None,
+    }
+}
+
 pub fn run(paths: &Paths, req: &Request, json: bool) {
     if !cfg!(unix) {
         fail(
