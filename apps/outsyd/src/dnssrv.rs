@@ -21,13 +21,8 @@ fn reply(sh: &Shared, raw: &[u8], max_udp: Option<usize>) -> Option<Vec<u8>> {
         return Some(r);
     }
     let c = sh.policy();
-    let who = c
-        .nodes
-        .get(&sh.node_id)
-        .map(|n| c.principals_of(n))
-        .unwrap_or_default();
     let ttl = sh.engine.lease_remaining().min(60) as u32;
-    Some(answer(&c, &who, &q, ttl, max_udp))
+    Some(answer(&c, &sh.node_id, &q, ttl, max_udp))
 }
 
 pub async fn serve(sh: Arc<Shared>) -> std::io::Result<()> {

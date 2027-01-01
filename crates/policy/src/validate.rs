@@ -22,6 +22,11 @@ impl fmt::Display for Issue {
     }
 }
 
+/// Longest a policy may stay on trial.
+pub const MAX_TRIAL_SECS: u64 = 86_400;
+/// Most connections one trial may ask for.
+pub const MAX_TRIAL_CHECKS: usize = 256;
+
 fn overlaps(a: &IpNet, b: &IpNet) -> bool {
     a.contains(&b.network()) || b.contains(&a.network())
 }
@@ -39,6 +44,20 @@ pub fn validate(p: &Policy, now: u64) -> Vec<Issue> {
         );
     }
     let _ = now;
+    if let Some(t) = &p.trial {
+        if t.confirm_by <= p.issued_at || t.confirm_by - p.issued_at > MAX_TRIAL_SECS {
+            bad(
+                "trial.confirm_by".into(),
+                "must be within a day after issued_at".into(),
+            );
+        }
+        if t.checks.len() > MAX_TRIAL_CHECKS {
+            bad("trial.checks".into(), "too many checks".into());
+        }
+        if t.base.len() != 64 || !t.base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bad("trial.base".into(), "not a SHA-256 digest".into());
+        }
+    }
     if p.control.len() > 8 {
         bad("control".into(), "at most 8 coordinator addresses".into());
     }

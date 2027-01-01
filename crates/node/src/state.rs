@@ -5,7 +5,7 @@
 //! Secrets are created with mode 0600.
 
 use outsy_model::Code;
-use outsy_policy::{wall_secs, Compiled, Reject, MAX_SKEW_SECS};
+use outsy_policy::{wall_secs, Compiled, Reject, TrialStatus, MAX_SKEW_SECS};
 use outsy_trust::{SignedPolicy, TrustBundle};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -57,6 +57,10 @@ pub struct PolicyState {
     pub last_wall_seen: u64,
     /// Set by `outsy state mark-restored` or by checkpoint mismatch.
     pub needs_fresh: bool,
+    /// The trial this node last fell back from (its verdict subject), so a
+    /// clock that restarts in the past cannot reopen it.
+    #[serde(default)]
+    pub reverted: Option<String>,
 }
 
 /// An operator-retained note of the newest generation they know exists. It
@@ -65,6 +69,21 @@ pub struct PolicyState {
 pub struct Checkpoint {
     pub tenant: String,
     pub generation: u64,
+}
+
+/// Stay off a trial already given up on, and say which one this snapshot is
+/// now off, if any.
+fn settle(c: &mut Compiled, reverted: Option<&str>) -> Option<String> {
+    if c.trial
+        .as_ref()
+        .is_some_and(|t| reverted == Some(t.subject.as_str()))
+    {
+        c.end_trial();
+    }
+    c.trial
+        .as_ref()
+        .filter(|t| t.status == TrialStatus::Reverted)
+        .map(|t| t.subject.clone())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -319,6 +338,18 @@ impl Store {
         self.save_policy_state(&s)
     }
 
+    /// Remember that the trial `subject` has been given up on here. Only a
+    /// `keep` verdict brings the node forward again.
+    pub fn mark_reverted(&self, subject: &str) -> Result<(), StateError> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.policy_state();
+        if s.reverted.as_deref() == Some(subject) {
+            return Ok(());
+        }
+        s.reverted = Some(subject.into());
+        self.save_policy_state(&s)
+    }
+
     /// Accept a snapshot received from a peer or coordinator. Persists it only
     /// if it is valid, fresh and not older than anything accepted before.
     pub fn accept_policy(&self, signed: &SignedPolicy) -> Result<Compiled, StateError> {
@@ -327,12 +358,19 @@ impl Store {
         let st = self.policy_state();
         let now = wall_secs();
         self.check_clock(&st, now)?;
-        let c = Compiled::accept(
-            signed,
+        // Whatever verdicts either copy has are kept: a `drop` must not be
+        // lost to a copy that predates it.
+        let mut signed = signed.clone();
+        if let Some(held) = self.load_signed() {
+            signed.merge_verdicts(&held);
+        }
+        let mut c = Compiled::accept(
+            &signed,
             &bundle,
             Some((st.root_generation, st.generation)),
             now,
         )?;
+        let reverted = settle(&mut c, st.reverted.as_deref());
         let gen = c.policy.generation;
         let newer = (c.root_generation, gen) > (st.root_generation, st.generation);
         // A restored disk must see strictly newer authority before it forwards.
@@ -341,7 +379,7 @@ impl Store {
         }
         self.write(
             "policy/current.json",
-            serde_json::to_string_pretty(signed)
+            serde_json::to_string_pretty(&signed)
                 .unwrap_or_default()
                 .as_bytes(),
             false,
@@ -359,6 +397,7 @@ impl Store {
             accepted_wall: now,
             last_wall_seen: now.max(st.last_wall_seen),
             needs_fresh: if newer { false } else { st.needs_fresh },
+            reverted: reverted.or(st.reverted),
         };
         self.save_policy_state(&new)?;
         Ok(c)
@@ -410,7 +449,8 @@ impl Store {
         }
         // Do not re-apply the "highest generation" rule here: this *is* the
         // highest generation we have.
-        let c = Compiled::accept(&signed, &bundle, None, now)?;
+        let mut c = Compiled::accept(&signed, &bundle, None, now)?;
+        settle(&mut c, st.reverted.as_deref());
         if (c.root_generation, c.policy.generation) < (st.root_generation, st.generation) {
             return Err(Reject {
                 code: Code::Stale,

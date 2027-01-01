@@ -3,11 +3,15 @@
 
 mod clock;
 pub mod impact;
+mod rules;
+mod trial;
 mod validate;
 
 pub use clock::{boottime_secs, wall_secs, Lease};
 pub mod fixture;
-pub use validate::{validate, Issue};
+pub use rules::LanRule;
+pub use trial::{TrialState, TrialStatus};
+pub use validate::{validate, Issue, MAX_TRIAL_CHECKS, MAX_TRIAL_SECS};
 
 use ipnet::{IpNet, Ipv4Net};
 use outsy_model::*;
@@ -77,6 +81,10 @@ pub struct AliasMap {
 
 /// A policy that passed signature, tenant, freshness and structural checks,
 /// with memberships folded into the node list and lookups precomputed.
+///
+/// `policy` describes the wiring in force. Its `grants` are empty: who may do
+/// what is asked through [`Compiled::decide_for`] and its neighbours, so no
+/// caller can decide from one rule set when two apply.
 #[derive(Debug, Clone)]
 pub struct Compiled {
     pub policy: Policy,
@@ -85,8 +93,9 @@ pub struct Compiled {
     pub root_generation: u64,
     pub nodes: HashMap<String, Node>,
     pub aliases: Vec<AliasMap>,
-    /// Temporary grants that have run out; kept only to explain a refusal.
-    pub expired: Vec<Grant>,
+    rules: Vec<rules::RuleSet>,
+    /// Set when the signed policy was published on trial.
+    pub trial: Option<TrialState>,
 }
 
 impl Compiled {
@@ -140,10 +149,14 @@ impl Compiled {
                     .join("; "),
             ));
         }
+        let trial = p.trial.clone();
         let mut c = Self::from_policy(p, &signed.memberships, now);
         c.digest = signed.digest();
         c.root_generation = root;
-        Ok(c)
+        match trial {
+            Some(t) => Self::resolve_trial(c, signed, bundle, &t, now),
+            None => Ok(c),
+        }
     }
 
     /// Compile without signature checks (the caller already verified). Used by
@@ -204,46 +217,65 @@ impl Compiled {
                 }
             }
         }
+        let mut policy = policy;
+        let rules = vec![rules::RuleSet::new(
+            std::mem::take(&mut policy.grants),
+            policy.services.clone(),
+            &nodes,
+        )];
         let mut c = Compiled {
             root_generation: policy.generation,
             policy,
             digest: String::new(),
             nodes,
             aliases,
-            expired: vec![],
+            rules,
+            trial: None,
         };
-        c.expire_grants(now);
+        c.advance(now);
         c
     }
 
-    /// Drop temporary grants that ended at or before `now`. Returns how many.
-    pub fn expire_grants(&mut self, now: u64) -> usize {
-        let before = self.expired.len();
-        let (gone, kept) = std::mem::take(&mut self.policy.grants)
-            .into_iter()
-            .partition(|g| g.expires_at.map(|e| e <= now).unwrap_or(false));
-        self.policy.grants = kept;
-        self.expired.extend::<Vec<Grant>>(gone);
-        self.expired.len() - before
+    /// Apply everything that is due at `now`: a trial nobody kept, and
+    /// temporary grants that have ended. Returns whether anything changed.
+    pub fn advance(&mut self, now: u64) -> bool {
+        let reverted = self
+            .trial
+            .as_ref()
+            .is_some_and(|t| t.status == TrialStatus::OnTrial && now >= t.confirm_by)
+            && self.end_trial();
+        let mut expired = 0;
+        for set in &mut self.rules {
+            expired += set.expire(now);
+        }
+        reverted || expired > 0
     }
 
-    /// When the next temporary grant ends.
-    pub fn next_grant_expiry(&self) -> Option<u64> {
-        self.policy.grants.iter().filter_map(|g| g.expires_at).min()
+    /// When `advance` next has something to do.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let grants = self
+            .rules
+            .iter()
+            .flat_map(|s| &s.grants)
+            .filter_map(|g| g.expires_at);
+        let trial = self
+            .trial
+            .iter()
+            .filter(|t| t.status == TrialStatus::OnTrial)
+            .map(|t| t.confirm_by);
+        grants.chain(trial).min()
     }
 
     /// The expired temporary grant that used to allow this, if any.
-    pub fn expired_grant_for(
-        &self,
-        who: &[Principal],
-        action: Action,
-        t: &Target<'_>,
-    ) -> Option<&Grant> {
-        self.expired.iter().find(|g| {
-            g.effect == Effect::Allow
-                && g.action == action
-                && g.principals.iter().any(|p| who.contains(p))
-                && self.resource_matches(&g.resource, t)
+    pub fn expired_grant_for(&self, node: &str, action: Action, t: &Target<'_>) -> Option<&Grant> {
+        self.rules.iter().find_map(|set| {
+            let who = set.principals.get(node)?;
+            set.expired.iter().find(|g| {
+                g.effect == Effect::Allow
+                    && g.action == action
+                    && g.principals.iter().any(|p| who.contains(p))
+                    && rules::resource_matches(&set.services, &g.resource, t)
+            })
         })
     }
 
@@ -258,102 +290,122 @@ impl Compiled {
         })
     }
 
-    pub fn principals_of(&self, n: &Node) -> Vec<Principal> {
-        let mut v = vec![Principal::Node(n.id.clone())];
-        v.extend(n.groups.iter().cloned().map(Principal::Group));
-        if n.role == Role::Gateway {
-            if let Some(s) = &n.site {
-                v.push(Principal::SiteLan(s.clone()));
+    /// May this device do `action` on the target? Every rule set in force
+    /// must allow it.
+    pub fn decide_for(&self, node: &str, action: Action, t: &Target<'_>) -> Decision {
+        let mut result = Decision {
+            allow: false,
+            reason: Reason::NoGrant,
+        };
+        if !self.nodes.contains_key(node) {
+            return result;
+        }
+        for (i, set) in self.rules.iter().enumerate() {
+            let Some(who) = set.principals.get(node) else {
+                return Decision {
+                    allow: false,
+                    reason: Reason::NoGrant,
+                };
+            };
+            let d = set.decide(who, action, t);
+            if !d.allow {
+                return d;
+            }
+            if i == 0 {
+                result = d;
             }
         }
-        v
+        result
     }
 
-    /// Core authorization: deny overrides allow, anything without an applicable
-    /// active grant is denied.
-    pub fn decide(&self, who: &[Principal], action: Action, t: &Target<'_>) -> Decision {
-        let mut allowed: Option<&str> = None;
-        for g in &self.policy.grants {
-            if g.action != action || !g.principals.iter().any(|p| who.contains(p)) {
-                continue;
+    /// The same question for a group or a LAN that has no device yet; used to
+    /// describe what a policy allows.
+    pub(crate) fn decide(&self, who: &[Principal], action: Action, t: &Target<'_>) -> Decision {
+        let mut result = Decision {
+            allow: false,
+            reason: Reason::NoGrant,
+        };
+        for (i, set) in self.rules.iter().enumerate() {
+            let d = set.decide(who, action, t);
+            if !d.allow {
+                return d;
             }
-            if !self.resource_matches(&g.resource, t) {
-                continue;
-            }
-            match g.effect {
-                Effect::Deny => {
-                    return Decision {
-                        allow: false,
-                        reason: Reason::DeniedBy(g.id.clone()),
-                    }
-                }
-                Effect::Allow => {
-                    allowed.get_or_insert(g.id.as_str());
-                }
+            if i == 0 {
+                result = d;
             }
         }
-        match allowed {
-            Some(id) => Decision {
-                allow: true,
-                reason: Reason::Granted(id.to_string()),
-            },
-            None => Decision {
-                allow: false,
-                reason: Reason::NoGrant,
-            },
-        }
+        result
     }
 
-    fn resource_matches(&self, r: &Resource, t: &Target<'_>) -> bool {
-        if r.site != t.site {
-            return false;
+    /// Whether any rule lets this device connect to something at `site`, so
+    /// that a route to it is worth having.
+    pub fn may_reach_site(&self, node: &str, site: &str) -> bool {
+        !self.rules.is_empty()
+            && self.rules.iter().all(|set| {
+                set.principals
+                    .get(node)
+                    .is_some_and(|who| set.may_reach_site(who, site))
+            })
+    }
+
+    /// What the LAN behind the gateway of `site` may start.
+    pub fn lan_rules(&self, site: &str) -> Vec<LanRule> {
+        let mut sets = self.rules.iter().map(|s| s.lan_rules(self, site));
+        let first = sets.next().unwrap_or_default();
+        sets.fold(first, |a, b| rules::intersect(&a, &b))
+    }
+
+    /// Everything that decides who may do what. It excludes generation and
+    /// validity dates, so a routine lease renewal compares equal.
+    pub fn authz_fingerprint(&self) -> String {
+        let mut nodes: Vec<&Node> = self.nodes.values().collect();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .map(|s| {
+                let who: std::collections::BTreeMap<_, _> = s.principals.iter().collect();
+                format!("{:?}{who:?}{:?}", s.grants, s.services)
+            })
+            .collect();
+        format!(
+            "{nodes:?}|{rules:?}|{:?}|{:?}",
+            self.policy.services, self.policy.sites
+        )
+    }
+
+    /// Whether anything allowed under `before` may be refused now, so that a
+    /// host plan made for `before` must never be restored.
+    pub fn narrowed_since(&self, before: &Compiled) -> bool {
+        if self.rules.len() > before.rules.len()
+            || before.nodes.keys().any(|k| !self.nodes.contains_key(k))
+            || before
+                .policy
+                .services
+                .iter()
+                .any(|s| !self.policy.services.contains(s))
+            || before.policy.sites.iter().any(|old| {
+                self.policy
+                    .site(&old.id)
+                    .is_none_or(|new| old.exports.iter().any(|e| !new.exports.contains(e)))
+            })
+        {
+            return true;
         }
-        if let (Some(a), Some(b)) = (&r.export, t.export) {
-            if a != b {
-                return false;
-            }
-        } else if r.export.is_some() && t.export.is_none() {
-            return false;
-        }
-        if let Some(c) = &r.cidr {
-            if !c.contains(&t.addr) {
-                return false;
-            }
-        }
-        if !r.protos.is_empty() {
-            match t.proto {
-                Some(p) if r.protos.contains(&p) => {}
-                _ => return false,
-            }
-        }
-        if !r.ports.is_empty() {
-            match t.port {
-                Some(p) if r.ports.iter().any(|x| x.contains(p)) => {}
-                _ => return false,
-            }
-        }
-        if let Some(sid) = &r.service {
-            // A service-scoped grant matches that service's own endpoint only.
-            match self.policy.services.iter().find(|s| &s.id == sid) {
-                Some(s) => {
-                    if s.site != t.site || s.addr != t.addr {
-                        return false;
-                    }
-                    if let Some(p) = t.port {
-                        if p != s.port {
-                            return false;
-                        }
-                    }
-                    if let Some(p) = t.proto {
-                        if p != s.proto {
-                            return false;
-                        }
-                    }
-                }
-                None => return false,
-            }
-        }
-        true
+        before.rules.iter().zip(&self.rules).any(|(old, new)| {
+            old.principals.iter().any(|(id, who)| {
+                new.principals
+                    .get(id)
+                    .is_some_and(|now| who.iter().any(|p| !now.contains(p)))
+            }) || old
+                .grants
+                .iter()
+                .any(|g| g.effect == Effect::Allow && !new.grants.contains(g))
+                || new
+                    .grants
+                    .iter()
+                    .any(|g| g.effect == Effect::Deny && !old.grants.contains(g))
+        })
     }
 
     pub fn alias_for(&self, site: &str, export: &str, real: Ipv4Addr) -> Option<Ipv4Addr> {
@@ -402,13 +454,13 @@ impl Compiled {
         }
     }
 
-    /// Services a node may see (`discovery.read`).
-    pub fn visible_services(&self, who: &[Principal]) -> Vec<&Service> {
+    /// Services a device may see (`discovery.read`).
+    pub fn visible_services(&self, node: &str) -> Vec<&Service> {
         self.policy
             .services
             .iter()
             .filter(|s| {
-                self.decide(who, Action::Discover, &self.service_target(s))
+                self.decide_for(node, Action::Discover, &self.service_target(s))
                     .allow
             })
             .collect()
@@ -492,3 +544,5 @@ pub fn allocate_alias(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trial_tests;

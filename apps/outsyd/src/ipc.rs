@@ -63,14 +63,6 @@ pub async fn serve(sh: Arc<Shared>, path: std::path::PathBuf) -> std::io::Result
     }
 }
 
-fn me_principals(sh: &Shared) -> Vec<Principal> {
-    let c = sh.policy();
-    c.nodes
-        .get(&sh.node_id)
-        .map(|n| c.principals_of(n))
-        .unwrap_or_default()
-}
-
 async fn handle(sh: &Arc<Shared>, req: Request, admin: bool) -> Response {
     match req {
         Request::Status => Response::Status(Box::new(status(sh).await)),
@@ -368,9 +360,9 @@ fn discover(sh: &Shared, site: Option<String>, dns_sd: Option<String>) -> Vec<Di
     if !sh.engine.live() {
         return vec![];
     }
-    let who = me_principals(sh);
+    let who = sh.node_id.as_str();
     let mut out = vec![];
-    for s in c.visible_services(&who) {
+    for s in c.visible_services(who) {
         let Some(st) = c.policy.site(&s.site) else {
             continue;
         };
@@ -380,7 +372,7 @@ fn discover(sh: &Shared, site: Option<String>, dns_sd: Option<String>) -> Vec<Di
         if dns_sd.is_some() && s.dns_sd != dns_sd {
             continue;
         }
-        let connect = c.decide(&who, Action::Connect, &c.service_target(s));
+        let connect = c.decide_for(who, Action::Connect, &c.service_target(s));
         out.push(DiscoverEntry {
             site: st.name.clone(),
             name: s.name.clone(),
@@ -427,7 +419,7 @@ async fn dns_query(sh: &Shared, fqdn: &str) -> Result<String, String> {
 async fn resolve(sh: &Arc<Shared>, site: &str, name: &str, via_dns: bool) -> ResolveAnswer {
     let c = sh.policy();
     let fq = format!("{name}.{site}.{}", c.policy.dns_suffix);
-    let who = me_principals(sh);
+    let who = sh.node_id.as_str();
     let (code, alias, detail) = if !sh.engine.live() {
         (
             Code::PolicyExpired,
@@ -435,7 +427,7 @@ async fn resolve(sh: &Arc<Shared>, site: &str, name: &str, via_dns: bool) -> Res
             "policy lease expired; names are withdrawn".to_string(),
         )
     } else {
-        match lookup(&c, &who, &fq) {
+        match lookup(&c, who, &fq) {
             Lookup::Found { alias, .. } => (
                 Code::Ok,
                 Some(alias.to_string()),
@@ -452,7 +444,7 @@ async fn resolve(sh: &Arc<Shared>, site: &str, name: &str, via_dns: bool) -> Res
                 });
                 match svc {
                     Some(s) => {
-                        let (code, d) = denial_reason(&c, &who, s);
+                        let (code, d) = denial_reason(&c, who, s);
                         (code, None, d)
                     }
                     None => (
@@ -499,7 +491,7 @@ fn check(name: &str, ok: bool, code: Code, detail: impl Into<String>) -> Check {
 
 async fn explain(sh: &Arc<Shared>, site: &str, service: &str, probe: bool, admin: bool) -> Explain {
     let c = sh.policy();
-    let who = me_principals(sh);
+    let who = sh.node_id.as_str();
     let mut checks: Vec<Check> = vec![];
     let mut fix: Option<String> = None;
     let done = |checks: &mut Vec<Check>, ck: Check, fx: Option<&str>, fix: &mut Option<String>| {
@@ -566,7 +558,7 @@ async fn explain(sh: &Arc<Shared>, site: &str, service: &str, probe: bool, admin
         &mut fix,
     );
     // 4. discovery permission
-    let disc = c.decide(&who, Action::Discover, &c.service_target(svc));
+    let disc = c.decide_for(who, Action::Discover, &c.service_target(svc));
     let dd = if admin {
         format!("{:?}", disc.reason)
     } else if disc.allow {
@@ -581,9 +573,9 @@ async fn explain(sh: &Arc<Shared>, site: &str, service: &str, probe: bool, admin
         &mut fix,
     );
     // 5. traffic permission
-    let conn = c.decide(&who, Action::Connect, &c.service_target(svc));
+    let conn = c.decide_for(who, Action::Connect, &c.service_target(svc));
     let ended = c
-        .expired_grant_for(&who, Action::Connect, &c.service_target(svc))
+        .expired_grant_for(who, Action::Connect, &c.service_target(svc))
         .filter(|_| !conn.allow);
     let cd = if let Some(g) = ended {
         format!("temporary access ended (rule {})", g.id)
@@ -603,7 +595,7 @@ async fn explain(sh: &Arc<Shared>, site: &str, service: &str, probe: bool, admin
     // 6. DNS
     let alias = c.service_alias(svc);
     let fq = outsy_discovery::fqdn(&c.policy, &st.name, &svc.name);
-    let dns_ok = matches!(lookup(&c, &who, &fq), Lookup::Found { alias: a, .. } if a == alias);
+    let dns_ok = matches!(lookup(&c, who, &fq), Lookup::Found { alias: a, .. } if a == alias);
     let dns_detail = match dns_query(sh, &fq).await {
         Ok(a) => format!("{fq} -> {alias}; resolver says {a}"),
         Err(e) => format!("{fq} -> {alias}; resolver unreachable: {e}"),

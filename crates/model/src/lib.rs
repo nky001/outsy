@@ -321,6 +321,32 @@ pub struct Policy {
     /// Signed, so a node can safely move to a new address it reads here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control: Vec<String>,
+    /// Set when this policy is on trial: unless a `keep` verdict arrives by
+    /// `confirm_by`, nodes allow only what both it and its base allow. Nodes
+    /// that predate trials refuse the whole policy, which is the safe answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<Trial>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trial {
+    /// Full SHA-256 (hex) of the signed payload of the last kept policy.
+    pub base: String,
+    /// Every node falls back on its own clock at this time.
+    pub confirm_by: UnixSecs,
+    /// Connections the source nodes try, to decide whether to keep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<TrialCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrialCheck {
+    /// Node id that makes the connection.
+    pub from: String,
+    /// Service id it must still reach.
+    pub service: String,
 }
 
 impl Policy {

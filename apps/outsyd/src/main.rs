@@ -312,11 +312,13 @@ async fn reconcile_loop(sh: Arc<Shared>) {
             }
             continue;
         }
-        let ended = sh.engine.expire_grants();
-        if ended > 0 {
-            tracing::info!(ended, "temporary access ended");
-            // Reapply the host plan without the ended rules.
+        let before = sh.policy();
+        if let Some(c) = sh.engine.advance() {
+            tracing::info!("temporary access or a trial ended");
+            sh.switched(&before, &c);
+            // Reapply the host plan without what ended.
             sh.applied_generation.store(0, Ordering::Relaxed);
+            sh.changed.notify_waiters();
         }
         let c = sh.policy();
         let Some(me) = c.nodes.get(&sh.node_id).cloned() else {

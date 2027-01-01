@@ -161,17 +161,6 @@ pub struct Engine {
     pub stats: Stats,
 }
 
-fn authz_digest(c: &Compiled) -> String {
-    // Everything that changes who may do what; excludes generation and
-    // validity dates so a routine lease renewal keeps established flows.
-    let mut nodes: Vec<_> = c.nodes.values().collect();
-    nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    format!(
-        "{:?}|{:?}|{:?}|{:?}",
-        nodes, c.policy.grants, c.policy.services, c.policy.sites
-    )
-}
-
 impl Engine {
     pub fn new(
         me: impl Into<String>,
@@ -180,7 +169,7 @@ impl Engine {
         cap: usize,
         timeouts: Timeouts,
     ) -> Self {
-        let authz = authz_digest(&c);
+        let authz = c.authz_fingerprint();
         Self {
             me: me.into(),
             policy: ArcSwap::from(c),
@@ -212,7 +201,7 @@ impl Engine {
     /// Install a new accepted policy. Flow state is kept when authorization is
     /// unchanged and for members that remain; otherwise flushed.
     pub fn set_policy(&self, c: Arc<Compiled>, lease: Lease) {
-        let digest = authz_digest(&c);
+        let digest = c.authz_fingerprint();
         let flush = {
             let mut cur = self.authz.lock().unwrap_or_else(|e| e.into_inner());
             let changed = *cur != digest;
@@ -236,25 +225,26 @@ impl Engine {
         }
     }
 
-    /// Stop honoring temporary grants that have ended, and end the flows they
-    /// allowed. Time comes from the lease (boot-time clock), so moving the wall
-    /// clock back does not prolong access. Returns how many grants ended.
-    pub fn expire_grants(&self) -> usize {
+    /// Apply what has come due since the policy was installed: end temporary
+    /// grants and give up on a trial nobody kept, closing the flows they
+    /// allowed. Time comes from the lease (boot-time clock), so moving the
+    /// wall clock back does not prolong access. Returns the new snapshot if
+    /// anything changed.
+    pub fn advance(&self) -> Option<Arc<Compiled>> {
         let cur = self.policy.load_full();
-        let Some(next) = cur.next_grant_expiry() else {
-            return 0;
-        };
-        let Some(lease) = **self.lease.load() else {
-            return 0;
-        };
+        let next = cur.next_deadline()?;
+        let lease = (**self.lease.load())?;
         let now = cur.policy.expires_at.saturating_sub(lease.remaining());
         if next > now {
-            return 0;
+            return None;
         }
         let mut c = (*cur).clone();
-        let n = c.expire_grants(now);
-        self.set_policy(Arc::new(c), lease);
-        n
+        if !c.advance(now) {
+            return None;
+        }
+        let c = Arc::new(c);
+        self.set_policy(c.clone(), lease);
+        Some(c)
     }
 
     /// Fail closed: after this every packet is dropped until a policy is set.
@@ -443,7 +433,6 @@ impl Engine {
         real: IpAddr,
         now: Instant,
     ) -> Result<Arc<PeerFlows>, Dropped> {
-        let who = c.principals_of(me);
         let t = Target {
             site,
             export: Some(export),
@@ -456,7 +445,7 @@ impl Engine {
             },
             service: None,
         };
-        let d = c.decide(&who, Action::Connect, &t);
+        let d = c.decide_for(&me.id, Action::Connect, &t);
         if !d.allow {
             return Err(dropped(
                 DropReason::Denied,
@@ -593,7 +582,6 @@ impl Engine {
                 }
             },
         };
-        let who = c.principals_of(node);
         let t = Target {
             site,
             export: Some(&export_id),
@@ -606,7 +594,7 @@ impl Engine {
             },
             service: None,
         };
-        let d = c.decide(&who, Action::Connect, &t);
+        let d = c.decide_for(&node.id, Action::Connect, &t);
         if !d.allow {
             let why = match d.reason {
                 Reason::DeniedBy(g) => format!("denied by {g}"),

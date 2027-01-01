@@ -182,6 +182,8 @@ impl OperatorCredential {
             pq_signature: pq_seed
                 .map(|s| pq::sign(&s, POLICY_DOMAIN, &payload))
                 .transpose()?,
+            base: None,
+            verdicts: vec![],
             delegated: Some(Box::new(Delegated {
                 operator: self.cert.clone(),
                 base,
@@ -236,6 +238,9 @@ pub(crate) fn check_scopes(
         || new.retired_aliases != base.retired_aliases
     {
         return no("sites or services");
+    }
+    if new.trial != base.trial {
+        return no("the trial");
     }
     if new.pq_signer != base.pq_signer {
         return no("signing keys");

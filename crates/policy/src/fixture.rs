@@ -56,6 +56,7 @@ pub fn base_policy(tenant: &str) -> Policy {
         revoked_nodes: vec![],
         revoked_operators: vec![],
         control: vec![],
+        trial: None,
         pq_signer: None,
     }
 }

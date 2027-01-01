@@ -49,9 +49,9 @@ pub fn split_name<'a>(p: &Policy, qname: &'a str) -> Result<(&'a str, &'a str), 
     }
 }
 
-/// Resolve a service name for a principal set. Used by the DNS server and by
+/// Resolve a service name as a device sees it. Used by the DNS server and by
 /// `outsy resolve`.
-pub fn lookup(c: &Compiled, who: &[Principal], qname: &str) -> Lookup {
+pub fn lookup(c: &Compiled, who: &str, qname: &str) -> Lookup {
     let (name, site_name) = match split_name(&c.policy, qname) {
         Ok(x) => x,
         Err(l) => return l,
@@ -68,7 +68,7 @@ pub fn lookup(c: &Compiled, who: &[Principal], qname: &str) -> Lookup {
         return Lookup::NoSuchService;
     };
     if !c
-        .decide(who, Action::Discover, &c.service_target(svc))
+        .decide_for(who, Action::Discover, &c.service_target(svc))
         .allow
     {
         return Lookup::NoSuchService;
@@ -79,8 +79,8 @@ pub fn lookup(c: &Compiled, who: &[Principal], qname: &str) -> Lookup {
     }
 }
 
-/// Reverse lookup of an alias for a principal set.
-pub fn reverse(c: &Compiled, who: &[Principal], ip: IpAddr) -> Option<String> {
+/// Reverse lookup of an alias as a device sees it.
+pub fn reverse(c: &Compiled, who: &str, ip: IpAddr) -> Option<String> {
     c.visible_services(who)
         .into_iter()
         .find(|s| c.service_alias(s) == ip)
@@ -93,8 +93,8 @@ pub fn reverse(c: &Compiled, who: &[Principal], ip: IpAddr) -> Option<String> {
 
 /// Why a caller cannot see/reach a service, in terms that are safe to show to
 /// the local operator. Roaming users get only the code.
-pub fn denial_reason(c: &Compiled, who: &[Principal], svc: &Service) -> (Code, String) {
-    let d = c.decide(who, Action::Discover, &c.service_target(svc));
+pub fn denial_reason(c: &Compiled, who: &str, svc: &Service) -> (Code, String) {
+    let d = c.decide_for(who, Action::Discover, &c.service_target(svc));
     if !d.allow {
         return (
             Code::DiscoveryDenied,
@@ -104,7 +104,7 @@ pub fn denial_reason(c: &Compiled, who: &[Principal], svc: &Service) -> (Code, S
             },
         );
     }
-    let t = c.decide(who, Action::Connect, &c.service_target(svc));
+    let t = c.decide_for(who, Action::Connect, &c.service_target(svc));
     if !t.allow {
         return (
             Code::TrafficDenied,

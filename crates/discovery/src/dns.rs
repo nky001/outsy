@@ -2,7 +2,6 @@
 //! in questions, A/AAAA/PTR/SRV/TXT answers, truncation on UDP.
 
 use crate::{fqdn, lookup, reverse, Lookup};
-use outsy_model::*;
 use outsy_policy::Compiled;
 use std::net::IpAddr;
 
@@ -163,7 +162,7 @@ pub fn ptr_name(ip: &str) -> Option<IpAddr> {
 /// the remaining policy lease. `max_udp` is `Some` for UDP transport.
 pub fn answer(
     c: &Compiled,
-    who: &[Principal],
+    who: &str,
     q: &Question,
     ttl_cap: u32,
     max_udp: Option<usize>,

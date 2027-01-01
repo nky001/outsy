@@ -279,6 +279,7 @@ pub fn network_init(
         revoked_nodes: vec![],
         revoked_operators: vec![],
         control: vec![],
+        trial: None,
         pq_signer: None,
     };
     std::fs::create_dir_all(&a.dir).unwrap_or_else(|e| fail(Code::Invalid, &e.to_string()));

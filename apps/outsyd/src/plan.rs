@@ -11,7 +11,6 @@ use outsy_platform::plan::*;
 use outsy_policy::Compiled;
 
 pub fn build_plan(c: &Compiled, me: &Node, cfg: &NodeConfig) -> Plan {
-    let who = c.principals_of(me);
     let mut routes: Vec<RouteSpec> = vec![
         RouteSpec {
             dst: IpNet::V4(c.policy.overlay_v4),
@@ -27,13 +26,7 @@ pub fn build_plan(c: &Compiled, me: &Node, cfg: &NodeConfig) -> Plan {
         if Some(s.id.as_str()) == my_site {
             continue;
         }
-        let may_connect = c.policy.grants.iter().any(|g| {
-            g.effect == Effect::Allow
-                && g.action == Action::Connect
-                && g.resource.site == s.id
-                && g.principals.iter().any(|p| who.contains(p))
-        });
-        if !may_connect {
+        if !c.may_reach_site(&me.id, &s.id) {
             continue;
         }
         for e in &s.exports {
@@ -65,63 +58,15 @@ pub fn build_plan(c: &Compiled, me: &Node, cfg: &NodeConfig) -> Plan {
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut allows = vec![];
-            for g in &c.policy.grants {
-                if g.effect != Effect::Allow || g.action != Action::Connect {
-                    continue;
-                }
-                if !g
-                    .principals
-                    .contains(&Principal::SiteLan(site_id.to_string()))
-                {
-                    continue;
-                }
-                let Some(remote) = c.policy.site(&g.resource.site) else {
-                    continue;
-                };
-                let ports: Vec<(u16, u16)> =
-                    g.resource.ports.iter().map(|p| (p.from, p.to)).collect();
-                if let Some(svc) = g
-                    .resource
-                    .service
-                    .as_ref()
-                    .and_then(|id| c.policy.services.iter().find(|s| &s.id == id))
-                {
-                    allows.push(LanAllow {
-                        daddr: host_net(c.service_alias(svc)),
-                        proto: Some(svc.proto),
-                        ports: vec![(svc.port, svc.port)],
-                    });
-                    continue;
-                }
-                for e in remote.exports.iter().filter(|e| {
-                    g.resource
-                        .export
-                        .as_deref()
-                        .map(|x| x == e.id)
-                        .unwrap_or(true)
-                }) {
-                    let d = match (&e.cidr, &e.alias) {
-                        (IpNet::V4(_), Some(a)) => IpNet::V4(*a),
-                        (IpNet::V6(_), _) => e.cidr,
-                        _ => continue,
-                    };
-                    if g.resource.protos.is_empty() {
-                        allows.push(LanAllow {
-                            daddr: d,
-                            proto: None,
-                            ports: vec![],
-                        });
-                    }
-                    for p in &g.resource.protos {
-                        allows.push(LanAllow {
-                            daddr: d,
-                            proto: Some(*p),
-                            ports: ports.clone(),
-                        });
-                    }
-                }
-            }
+            let allows = c
+                .lan_rules(site_id)
+                .into_iter()
+                .map(|r| LanAllow {
+                    daddr: r.daddr,
+                    proto: r.proto,
+                    ports: r.ports,
+                })
+                .collect();
             Some(GatewaySpec {
                 lan_iface: lan.clone(),
                 exports,
@@ -151,13 +96,6 @@ pub fn build_plan(c: &Compiled, me: &Node, cfg: &NodeConfig) -> Plan {
         routes,
         gateway,
         dns,
-    }
-}
-
-fn host_net(a: std::net::IpAddr) -> IpNet {
-    match a {
-        std::net::IpAddr::V4(a) => IpNet::V4(ipnet::Ipv4Net::new(a, 32).unwrap_or_default()),
-        std::net::IpAddr::V6(a) => IpNet::V6(ipnet::Ipv6Net::new(a, 128).unwrap_or_default()),
     }
 }
 

@@ -14,10 +14,12 @@ mod operator;
 mod pq;
 mod token;
 pub mod tpm;
+mod verdict;
 pub use operator::{
     Delegated, OperatorCert, OperatorCredential, Scope, SignedOperator, OPERATOR_DOMAIN,
 };
 pub use token::{JoinToken, TOKEN_PREFIX};
+pub use verdict::{SignedVerdict, Verdict};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use outsy_model::{Invite, Policy, POLICY_VERSION};
@@ -679,6 +681,13 @@ pub struct SignedPolicy {
     /// The second signature of a hybrid network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_signature: Option<String>,
+    /// For a policy on trial: the last kept policy, which the signed payload
+    /// names by digest. It carries no base or verdicts of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Box<SignedPolicy>>,
+    /// Root-signed verdicts on a trial.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdicts: Vec<SignedVerdict>,
 }
 
 pub const POLICY_TYPE: &str = "outsy.policy.v1";
@@ -695,6 +704,8 @@ pub fn sign_policy(key: &SigningKey, policy: &Policy) -> Result<SignedPolicy> {
         memberships: vec![],
         delegated: None,
         pq_signature: None,
+        base: None,
+        verdicts: vec![],
     })
 }
 
@@ -922,6 +933,7 @@ mod tests {
             revoked_nodes: vec![],
             revoked_operators: vec![],
             control: vec![],
+            trial: None,
             pq_signer: None,
         }
     }
@@ -954,6 +966,8 @@ mod tests {
             memberships: vec![],
             delegated: None,
             pq_signature: None,
+            base: None,
+            verdicts: vec![],
         };
         assert!(sp.verify(&t.bundle()).is_err());
     }

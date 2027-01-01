@@ -53,7 +53,7 @@ fn subjects(c: &Compiled) -> Vec<Subject> {
         .values()
         .map(|n| Subject {
             name: n.name.clone(),
-            principals: c.principals_of(n),
+            principals: crate::rules::principals(n),
         })
         .collect();
     for i in &c.policy.invites {
@@ -70,7 +70,7 @@ fn subjects(c: &Compiled) -> Vec<Subject> {
             principals,
         });
     }
-    let named: Vec<&Principal> = c.policy.grants.iter().flat_map(|g| &g.principals).collect();
+    let named: Vec<&Principal> = grants(c).flat_map(|g| &g.principals).collect();
     for p in named {
         if !matches!(p, Principal::Node(_)) {
             let name = describe_principal(&c.policy, p);
@@ -83,6 +83,11 @@ fn subjects(c: &Compiled) -> Vec<Subject> {
         }
     }
     out
+}
+
+/// Rules of the policy itself; a trial's fallback is never described here.
+fn grants(c: &Compiled) -> impl Iterator<Item = &Grant> {
+    c.rules.iter().take(1).flat_map(|s| &s.grants)
 }
 
 pub fn describe_principal(p: &Policy, who: &Principal) -> String {
@@ -168,7 +173,7 @@ pub fn access(c: &Compiled) -> BTreeSet<Access> {
                 }
             }
         }
-        for g in &c.policy.grants {
+        for g in grants(c) {
             let applies = g.effect == Effect::Allow
                 && g.action == Action::Connect
                 && g.resource.service.is_none()
@@ -203,7 +208,7 @@ fn site_denied(c: &Compiled, s: &Subject, site: &str) -> bool {
         site: site.into(),
         ..Default::default()
     };
-    c.policy.grants.iter().any(|g| {
+    grants(c).any(|g| {
         g.effect == Effect::Deny
             && g.action == Action::Connect
             && g.resource == whole
@@ -246,7 +251,7 @@ pub fn violations(c: &Compiled, guards: &[Guard]) -> Vec<String> {
                     if site_denied(c, s, &g.site) {
                         continue;
                     }
-                    for r in &c.policy.grants {
+                    for r in grants(c) {
                         if r.effect == Effect::Allow
                             && r.action == Action::Connect
                             && r.resource.site == g.site

@@ -90,25 +90,31 @@ impl Shared {
         let lease = Lease::new(c.policy.expires_at, wall_secs());
         let c = Arc::new(c);
         self.engine.set_policy(c.clone(), lease);
+        // The stored copy carries every verdict seen, which peers need too.
+        *self.signed.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.store.load_signed().or(Some(signed));
+        self.closed_by_expiry.store(false, Ordering::Relaxed);
+        self.switched(&before, &c);
+        self.note("ok");
+        self.changed.notify_waiters();
+        Ok(gen)
+    }
+
+    /// What has to follow the engine moving to a new snapshot, whether a new
+    /// policy arrived or the one in force changed by itself.
+    pub fn switched(self: &Arc<Self>, before: &Compiled, c: &Compiled) {
         let pq_required = c.policy.min_profile.requires_pq_auth();
         self.pq_required.store(pq_required, Ordering::Relaxed);
-        *self.signed.lock().unwrap_or_else(|e| e.into_inner()) = Some(signed);
-        self.closed_by_expiry.store(false, Ordering::Relaxed);
-
         // Authority shrank? Then no older plan may ever be restored by a rollback.
-        let shrank = before.nodes.keys().any(|k| !c.nodes.contains_key(k))
-            || before
-                .policy
-                .grants
-                .iter()
-                .any(|g| !c.policy.grants.contains(g))
-            || before
-                .policy
-                .services
-                .iter()
-                .any(|s| !c.policy.services.contains(s));
-        if shrank {
-            let _ = self.helper.floor(gen);
+        if c.narrowed_since(before) {
+            let _ = self.helper.floor(c.policy.generation);
+        }
+        if let Some(t) = &c.trial {
+            if t.status == outsy_policy::TrialStatus::Reverted {
+                if let Err(e) = self.store.mark_reverted(&t.subject) {
+                    tracing::warn!(error = %e, "could not record that the trial was given up");
+                }
+            }
         }
         // Revocation takes effect on live sessions immediately.
         let conns: Vec<Arc<PeerConn>> = self
@@ -130,8 +136,5 @@ impl Shared {
                 pc.conn.close(1u32.into(), b"hybrid required");
             }
         }
-        self.note("ok");
-        self.changed.notify_waiters();
-        Ok(gen)
     }
 }

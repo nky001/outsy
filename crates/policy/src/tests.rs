@@ -27,7 +27,7 @@ fn same_ip_same_name_in_two_sites_get_distinct_aliases() {
 fn grants_are_scoped_to_site_and_service() {
     let c = compiled();
     let laptop = c.nodes.get("n-laptop").unwrap();
-    let who = c.principals_of(laptop);
+    let who = crate::rules::principals(laptop);
     let w = &c.policy.services[0];
     let h = &c.policy.services[1];
     assert!(c.decide(&who, Action::Connect, &c.service_target(w)).allow);
@@ -36,7 +36,10 @@ fn grants_are_scoped_to_site_and_service() {
     assert!(!d.allow);
     assert_eq!(d.reason, Reason::NoGrant);
     // discovery is a separate permission
-    assert!(c.visible_services(&who).iter().all(|s| s.site == WORKSHOP));
+    assert!(c
+        .visible_services("n-laptop")
+        .iter()
+        .all(|s| s.site == WORKSHOP));
 }
 
 #[test]
@@ -52,7 +55,7 @@ fn deny_overrides_allow() {
     d.effect = Effect::Deny;
     p.grants.push(d);
     let c = Compiled::from_policy(p, &[], 1_100);
-    let who = c.principals_of(c.nodes.get("n-laptop").unwrap());
+    let who = crate::rules::principals(c.nodes.get("n-laptop").unwrap());
     let r = c.decide(
         &who,
         Action::Connect,
@@ -65,16 +68,13 @@ fn deny_overrides_allow() {
 fn site_lan_principal_only_for_gateways() {
     let c = compiled();
     let laptop = c.nodes.get("n-laptop").unwrap();
-    assert!(!c
-        .principals_of(laptop)
+    assert!(!crate::rules::principals(laptop)
         .iter()
         .any(|p| matches!(p, Principal::SiteLan(_))));
     let gw = c.nodes.get("n-gw-h").unwrap();
-    assert!(c
-        .principals_of(gw)
-        .contains(&Principal::SiteLan(HOME.into())));
+    assert!(crate::rules::principals(gw).contains(&Principal::SiteLan(HOME.into())));
     // home LAN reaches the workshop printer but there is no reverse grant
-    let who = c.principals_of(gw);
+    let who = crate::rules::principals(gw);
     assert!(
         c.decide(
             &who,
@@ -83,7 +83,7 @@ fn site_lan_principal_only_for_gateways() {
         )
         .allow
     );
-    let who_w = c.principals_of(c.nodes.get("n-gw-w").unwrap());
+    let who_w = crate::rules::principals(c.nodes.get("n-gw-w").unwrap());
     assert!(
         !c.decide(
             &who_w,
@@ -262,14 +262,14 @@ mod operator {
             c.decide(&who, Action::Connect, &c.service_target(svc))
                 .allow
         );
-        assert_eq!(c.expire_grants(1_199), 0);
-        assert_eq!(c.expire_grants(1_200), 1);
+        assert!(!c.advance(1_199));
+        assert!(c.advance(1_200));
         assert!(
             !c.decide(&who, Action::Connect, &c.service_target(svc))
                 .allow
         );
         assert_eq!(
-            c.expired_grant_for(&who, Action::Connect, &c.service_target(svc))
+            c.expired_grant_for("n-c", Action::Connect, &c.service_target(svc))
                 .unwrap()
                 .id,
             "g-temp"

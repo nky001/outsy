@@ -9,7 +9,7 @@ use crate::Authorizer;
 use outsy_model::Action;
 use outsy_policy::{Compiled, Reject, Target};
 use outsy_trust::{SignedPolicy, TrustBundle};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Answers "may this peer open this service" from a verified policy.
 ///
@@ -25,6 +25,8 @@ struct Inner {
     site: String,
     bundle: TrustBundle,
     current: RwLock<Arc<Compiled>>,
+    /// The envelope `current` came from, so that no verdict is ever lost.
+    signed: Mutex<SignedPolicy>,
 }
 
 impl PolicyAuthorizer {
@@ -41,6 +43,7 @@ impl PolicyAuthorizer {
                 site: site.into(),
                 bundle,
                 current: RwLock::new(Arc::new(compiled)),
+                signed: Mutex::new(signed.clone()),
             }),
         })
     }
@@ -50,7 +53,11 @@ impl PolicyAuthorizer {
     pub fn update(&self, signed: &SignedPolicy, now: u64) -> Result<u64, Reject> {
         let current = self.snapshot();
         let have = (current.root_generation, current.policy.generation);
-        let next = Compiled::accept(signed, &self.inner.bundle, Some(have), now)?;
+        let mut held = self.inner.signed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut signed = signed.clone();
+        signed.merge_verdicts(&held);
+        let next = Compiled::accept(&signed, &self.inner.bundle, Some(have), now)?;
+        *held = signed;
         let generation = next.policy.generation;
         *self
             .inner
@@ -64,7 +71,27 @@ impl PolicyAuthorizer {
         self.snapshot().policy.generation
     }
 
+    /// The policy in force now: temporary grants and unkept trials end on
+    /// time even if no update ever arrives.
     fn snapshot(&self) -> Arc<Compiled> {
+        let c = self.stored();
+        let now = outsy_policy::wall_secs();
+        if c.next_deadline().is_none_or(|t| t > now) {
+            return c;
+        }
+        let mut current = self
+            .inner
+            .current
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = (**current).clone();
+        if next.advance(now) {
+            *current = Arc::new(next);
+        }
+        current.clone()
+    }
+
+    fn stored(&self) -> Arc<Compiled> {
         self.inner
             .current
             .read()
@@ -82,13 +109,15 @@ impl PolicyAuthorizer {
         let Some(node) = c.nodes.get(peer) else {
             return Vec::new();
         };
-        let who = c.principals_of(node);
         let mut out: Vec<String> = c
             .policy
             .services
             .iter()
             .filter(|s| s.site == self.inner.site)
-            .filter(|s| c.decide(&who, Action::Connect, &c.service_target(s)).allow)
+            .filter(|s| {
+                c.decide_for(&node.id, Action::Connect, &c.service_target(s))
+                    .allow
+            })
             .map(|s| s.name.clone())
             .collect();
         out.sort();
@@ -107,14 +136,13 @@ impl Authorizer for PolicyAuthorizer {
         let Some(node) = c.nodes.get(peer) else {
             return false;
         };
-        let who = c.principals_of(node);
         c.policy
             .services
             .iter()
             .filter(|s| s.site == self.inner.site && (s.name == service || s.id == service))
             .any(|s| {
                 let t: Target<'_> = c.service_target(s);
-                c.decide(&who, Action::Connect, &t).allow
+                c.decide_for(&node.id, Action::Connect, &t).allow
             })
     }
 }

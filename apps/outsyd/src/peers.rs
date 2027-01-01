@@ -271,9 +271,8 @@ async fn handle_req(
                     message: "no such service at this site".into(),
                 };
             };
-            let who = c.principals_of(node);
             if !c
-                .decide(&who, Action::Connect, &c.service_target(svc))
+                .decide_for(&node.id, Action::Connect, &c.service_target(svc))
                 .allow
             {
                 return PeerResp::Err {
