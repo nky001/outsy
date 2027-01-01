@@ -48,6 +48,15 @@ pub struct Inner {
     probe: Option<(SignedAsk, BTreeMap<String, SignedReport>)>,
 }
 
+/// The held policy as watchers are sent it. Worked out once for each change:
+/// checking its signature again for every watcher is most of the time a push
+/// to a large network takes.
+struct Latest {
+    signed: SignedPolicy,
+    root: Option<u64>,
+    generation: Option<u64>,
+}
+
 pub struct Coord {
     dir: PathBuf,
     bundle: TrustBundle,
@@ -58,6 +67,7 @@ pub struct Coord {
     certificate: RwLock<String>,
     inner: Mutex<Inner>,
     compiled: RwLock<Option<Arc<Compiled>>>,
+    latest: RwLock<Option<Arc<Latest>>>,
     /// Bumped whenever the policy or its memberships change.
     changed: watch::Sender<u64>,
     claimed: broadcast::Sender<MembershipProof>,
@@ -124,6 +134,7 @@ impl Coord {
                 probe: None,
             }),
             compiled: RwLock::new(None),
+            latest: RwLock::new(None),
             changed: watch::Sender::new(0),
             claimed: broadcast::Sender::new(256),
             watching: AtomicUsize::new(0),
@@ -550,8 +561,15 @@ impl Coord {
         Some(s)
     }
 
+    fn latest(&self) -> Option<Arc<Latest>> {
+        self.latest
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn current(&self) -> Option<SignedPolicy> {
-        self.snapshot(&self.lock())
+        self.latest().map(|l| l.signed.clone())
     }
 
     /// Rebuild the membership view used to admit refresh connections, and tell
@@ -574,12 +592,18 @@ impl Coord {
         }
         *self.compiled.write().unwrap_or_else(|e| e.into_inner()) = c;
         // Snapshot with membership proofs, for a relay (or backup) that reads files.
-        if let Some(s) = self.snapshot(i) {
+        let latest = self.snapshot(i).map(|s| {
             let text = serde_json::to_string_pretty(&s).unwrap_or_default();
             if let Err(e) = write_atomic(&self.dir.join("current.json"), text.as_bytes(), false) {
                 tracing::warn!("cannot write current.json: {e}");
             }
-        }
+            Arc::new(Latest {
+                root: s.root_generation(&self.bundle).ok(),
+                generation: s.verify(&self.bundle).ok().map(|p| p.generation),
+                signed: s,
+            })
+        });
+        *self.latest.write().unwrap_or_else(|e| e.into_inner()) = latest;
         self.changed.send_modify(|v| *v += 1);
     }
 
@@ -1098,13 +1122,14 @@ impl Coord {
         generation: u64,
         memberships: usize,
         verdicts: usize,
-    ) -> Option<SignedPolicy> {
+    ) -> Option<Arc<Latest>> {
         let held = self.compiled()?;
         let ours = (held.root_generation, held.policy.generation);
         // A node that does not say which root it holds is compared by number.
         let theirs = (root.unwrap_or(ours.0), generation);
-        let cur = self.current()?;
-        let more = cur.memberships.len() != memberships || cur.verdicts.len() > verdicts;
+        let cur = self.latest()?;
+        let more =
+            cur.signed.memberships.len() != memberships || cur.signed.verdicts.len() > verdicts;
         (ours > theirs || (ours == theirs && more)).then_some(cur)
     }
 
@@ -1126,7 +1151,9 @@ impl Coord {
         let root = have_root.or_else(|| self.compiled().map(|c| c.root_generation));
         self.note_holds(&id, root.unwrap_or(0), have_generation, have_verdicts);
         CtlResp::Policy {
-            signed: self.newer_than(have_root, have_generation, have_memberships, have_verdicts),
+            signed: self
+                .newer_than(have_root, have_generation, have_memberships, have_verdicts)
+                .map(|l| l.signed.clone()),
             now: wall_secs(),
         }
     }
@@ -1178,23 +1205,20 @@ impl Coord {
                 let _ = tx.finish();
                 break;
             }
-            if let Some(signed) = self.newer_than(
+            if let Some(latest) = self.newer_than(
                 Some(have.root),
                 have.generation,
                 have.memberships,
                 have.verdicts,
             ) {
                 have = Held {
-                    root: signed.root_generation(&self.bundle).unwrap_or(have.root),
-                    generation: signed
-                        .verify(&self.bundle)
-                        .map(|p| p.generation)
-                        .unwrap_or(have.generation),
-                    memberships: signed.memberships.len(),
-                    verdicts: signed.verdicts.len(),
+                    root: latest.root.unwrap_or(have.root),
+                    generation: latest.generation.unwrap_or(have.generation),
+                    memberships: latest.signed.memberships.len(),
+                    verdicts: latest.signed.verdicts.len(),
                 };
                 let msg = CtlResp::Policy {
-                    signed: Some(signed),
+                    signed: Some(latest.signed.clone()),
                     now: wall_secs(),
                 };
                 if ctl::write_msg(&mut tx, &msg).await.is_err() {
