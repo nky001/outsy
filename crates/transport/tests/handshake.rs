@@ -214,6 +214,15 @@ async fn unadmitted_and_revoked_nodes_are_refused() {
             assert!(r.is_ok(), "unadmitted peer must be disconnected");
         }
     }
+    // A request already waiting for its answer when that happens says why.
+    let said = match dial(&bad, addr, &a.id).await {
+        Err(e) => e.to_string(),
+        Ok(conn) => ctl::call::<_, String>(&conn, &"anything")
+            .await
+            .unwrap_err()
+            .to_string(),
+    };
+    assert!(said.contains("refused: not in policy"), "{said}");
 }
 
 #[tokio::test]
