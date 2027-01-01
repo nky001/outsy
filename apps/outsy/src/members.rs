@@ -300,7 +300,12 @@ pub fn pull(a: &Admin, from: Option<&Path>, socket: Option<&Path>) {
             "pass --from <current.json> or --socket <path>",
         );
     };
-    let held = verified(a, &signed);
+    adopt(a, &signed);
+}
+
+/// The same, for a policy already in hand.
+pub fn adopt(a: &Admin, signed: &SignedPolicy) {
+    let held = verified(a, signed);
     let mut draft = a.draft();
     let now = wall_secs();
     let before = draft.nodes.len();

@@ -25,6 +25,7 @@ URL:      https://outsy.niti.life
 Vendor:   Nitish <hello@niti.life>
 Packager: Nitish <hello@niti.life>
 Requires: nftables, iproute, systemd
+Recommends: openssh-clients
 
 %description
 Outsy connects people and sites to specific services, even when their networks

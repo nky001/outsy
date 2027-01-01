@@ -18,6 +18,8 @@ Outsy connects people and sites to specific devices, such as one printer, camera
 | | |
 | --- | --- |
 | **Access that ends by itself** | `--for 2h` stops on every node at the deadline, even with the server offline. Open connections are cut. |
+| **Machines without passwords** | Add a machine once; after that `outsy open pi` just works, under the same rules and revocation. |
+| **Agents with their own limits** | An AI agent gets its own key, named machines and an end date, and can be made to wait for your approval. |
 | **A preview before you sign** | `outsy policy diff` says who would gain or lose access, in plain words. |
 | **Guardrails** | State what must never be possible. A policy that allows it cannot be signed. |
 | **Same addresses, no renumbering** | `printer.home` and `printer.workshop` can both be `192.168.1.50`. |
@@ -40,7 +42,7 @@ echo "deb [signed-by=/usr/share/keyrings/outsy.gpg] https://github.com/nky001/ou
 sudo apt update && sudo apt install outsy
 ```
 
-The repository is signed with key `CDB1 368A CA7C 8AEC 7D24 4128 4C9B 9148 86F2 17DF` ([packaging/outsy-archive.asc](packaging/outsy-archive.asc)). On Fedora and RHEL, install the package from the [latest release](https://github.com/nky001/outsy/releases/latest): `sudo dnf install ./outsy-0.4.0-1.x86_64.rpm`.
+The repository is signed with key `CDB1 368A CA7C 8AEC 7D24 4128 4C9B 9148 86F2 17DF` ([packaging/outsy-archive.asc](packaging/outsy-archive.asc)). On Fedora and RHEL, install the package from the [latest release](https://github.com/nky001/outsy/releases/latest): `sudo dnf install ./outsy-0.5.0-1.x86_64.rpm`.
 
 <details>
 <summary><b>Containers</b></summary>
@@ -82,6 +84,7 @@ The signing key never leaves your machine. The coordinator only hands out rules 
 | A laptop is stolen | `outsy revoke laptop`, then sign and publish. A later rollback never lets it back in. |
 | The coordinator goes down | Nodes keep working until their policy lease ends, 24 hours by default, then stop forwarding. |
 | The relay is compromised | It holds no keys to the traffic passing through it. |
+| An agent runs wild | `outsy agent stop <name>` ends its connections. Its access also expires by itself. |
 | A change cuts something off | Publish it with `--confirm`: unless the connections that worked still work, nodes go back by themselves. |
 | A rule change was a mistake | `outsy policy history`, then `outsy policy rollback <generation>`. |
 | Someone moves the system clock | Temporary access still ends on time. |
@@ -95,11 +98,56 @@ The signing key never leaves your machine. The coordinator only hands out rules 
 | Watch a node live | `outsy status --watch` |
 | Give a contractor two hours | `outsy grant add --to group:contractors --action connect --site home --service printer --for 2h` |
 | Review who can reach what | `outsy policy access` |
+| Use a machine without passwords | `outsy machine add pi user@host --control <server>:7444`, then `outsy open pi` |
+| Let an agent work on it | `outsy agent add builder --on pi --for 7d` |
 | Apply changes, going back if they cut something off | `outsy policy publish --confirm 2m --control <server>:7444` |
 | Apply changes without a trial | `outsy policy sign --out policy.signed.json`, then `outsy policy publish policy.signed.json --control <server>:7444` |
 | Check an installation | `outsy doctor` |
 
 Every command accepts `--json`, and exit codes are stable.
+</details>
+
+<details>
+<summary><b>Your machines, for you and your agents</b></summary>
+
+You need a network (`outsy network init`) and a coordinator (`outsy-control`). Then, once for each machine you can already reach over SSH:
+
+```sh
+outsy machine add pi pi@192.168.1.20 --control coordinator.example:7444
+```
+
+`ssh` asks for the password that one time, and Outsy never sees it. The machine needs no root: Outsy runs there as your user and passes connections to its SSH server. Afterwards:
+
+```sh
+outsy open pi                          # a shell
+outsy run pi -- systemctl status app   # one command
+outsy cp notes.txt pi:/tmp/            # a copy
+outsy forward pi:8080                  # its web page, on your own localhost
+outsy machine list                     # what is up, and what you may do there
+```
+
+An AI agent is a member with its own key:
+
+```sh
+outsy agent add builder --on pi --for 7d
+OUTSY_HOME=~/.local/share/outsy/agents/builder outsy run pi --json -- make test
+outsy agent stop builder
+```
+
+Its certificate names the machines and accounts it was given, ends on its date, and allows no shell and no port forwarding, only jobs.
+
+- **Jobs survive a dropped line.** The same `--job <name>` never runs twice; ask for it again to get the result.
+- **Output is bounded.** Long output keeps its start and end (`--limit`) and says it was cut.
+- **Ask first.** `--check` says whether a command would be allowed and would need approval, without running it.
+- **Approval.** With `agent add --confirm`, nothing runs until you `outsy approve pi <job>`. You see the command as the machine holds it, and sign exactly that.
+- **Stable exit codes.** The command's own; 21 waiting for approval; 10 refused; 14 unreachable.
+- **MCP.** `outsy mcp` offers the same as tools: list machines, check access, run a command, get a job.
+
+The policy `machine add` signs lasts 30 days, or as long as the one you already hold. When it ends, your machines stop answering through Outsy (their own SSH is untouched). Let the coordinator renew it with an operator key that has the `lease` scope (see below), or sign and publish again before then.
+
+`machine add` and the `agent` commands sign and publish your draft policy, including other changes waiting in it. They refuse while a policy trial is open or after one was dropped.
+
+What this does not do: an agent that may run commands as an account can do whatever that account can, including leaving things behind, so give it an account of its own. Stopping an agent ends its connections, not programs it already started. An agent running under your own login can read your keys, so run it under another login or on another machine. Linux only for now.
 </details>
 
 <details>
@@ -167,7 +215,7 @@ Device certificates on a hybrid network carry an ML-DSA-65 key as well, and ever
 
 Without a TPM, the device key can be sealed with `systemd-creds` and passed to the service as the `outsy-device-key` credential; [outsyd.service](packaging/systemd/outsyd.service) shows the two lines. The same works for `operator.json` with `LoadCredentialEncrypted=`.
 
-Release files carry a Sigstore attestation: `gh attestation verify outsy_0.4.0_amd64.deb --repo nky001/outsy`. `SHA256SUMS` is also signed with the maintainer's Minisign 2 key (SLH-DSA, a post-quantum signature), which is kept off GitHub. Check it with minisign 2.0 or later, or with `pipx run minisign2`, then check the files against it:
+Release files carry a Sigstore attestation: `gh attestation verify outsy_0.5.0_amd64.deb --repo nky001/outsy`. `SHA256SUMS` is also signed with the maintainer's Minisign 2 key (SLH-DSA, a post-quantum signature), which is kept off GitHub. Check it with minisign 2.0 or later, or with `pipx run minisign2`, then check the files against it:
 
 ```sh
 minisign -V -m SHA256SUMS -x SHA256SUMS.minisig2 -P U0ztcKr1AoZzj62eCGzfXGwmPmirEeKDzICwcftAyR3Zh2SEqsOfzVeB

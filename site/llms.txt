@@ -2,7 +2,7 @@
 
 > Outsy is a free, self-hosted tool that connects people and sites to specific devices, even when both networks use the same IP addresses. Access can expire by itself.
 
-Outsy 0.4.0 is written in Rust by Nitish (https://niti.life, hello@niti.life) and licensed under MIT or Apache-2.0. Nodes run on Linux (x86-64 and ARM64). The management command line also runs on Windows. There is no hosted service and no account.
+Outsy 0.5.0 is written in Rust by Nitish (https://niti.life, hello@niti.life) and licensed under MIT or Apache-2.0. Nodes run on Linux (x86-64 and ARM64). The management command line also runs on Windows. There is no hosted service and no account.
 
 - [Overview](https://outsy.niti.life/)
 - [Quick start](https://outsy.niti.life/quickstart/)
@@ -13,6 +13,13 @@ Outsy 0.4.0 is written in Rust by Nitish (https://niti.life, hello@niti.life) an
 - pip: `pip install outsy`
 - Cargo: `cargo install outsy`
 - Debian, Ubuntu, Fedora and RHEL packages: https://outsy.niti.life/#install
+
+## Machines and agents
+
+- Add a machine once: `outsy machine add pi user@host --control server:7444`. Then `outsy open pi`, `outsy run pi -- command`, `outsy cp`, `outsy forward`. No root on the machine.
+- Give an agent its own identity: `outsy agent add builder --on pi --for 7d`; `outsy agent stop builder` ends it.
+- For agents: `--json` on every command, `--check` before acting, `--job name` so a retry never runs twice, exit code 21 while waiting for approval, and `outsy mcp` for MCP tools.
+- Apply a policy change safely: `outsy policy publish --confirm 2m --control server:7444`. Exit code 0 kept, 19 dropped, 20 undecided.
 
 ## When something goes wrong
 

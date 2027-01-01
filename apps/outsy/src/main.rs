@@ -4,6 +4,8 @@
 mod admin;
 mod client;
 mod connectors;
+#[cfg(unix)]
+mod machines;
 mod members;
 mod remote;
 mod scaffold;
@@ -46,6 +48,82 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Add machines you can reach over SSH; afterwards no password is asked.
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Machine(machines::MachineCmd),
+    /// A shell on a machine.
+    #[cfg(unix)]
+    Open {
+        name: String,
+        /// Log in as this account instead of the default.
+        #[arg(long = "as")]
+        account: Option<String>,
+        #[command(flatten)]
+        home: machines::HomeArg,
+        /// A command to run in that shell instead, after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Copy files to or from a machine: `outsy cp notes.txt pi:`.
+    #[cfg(unix)]
+    Cp {
+        from: String,
+        to: String,
+        #[command(flatten)]
+        home: machines::HomeArg,
+    },
+    /// Open a machine's port on this computer: `outsy forward pi:8080`.
+    #[cfg(unix)]
+    Forward {
+        target: String,
+        /// The port here, if not the same.
+        #[arg(long)]
+        local: Option<u16>,
+        #[command(flatten)]
+        home: machines::HomeArg,
+    },
+    /// Run one command on a machine, as a job that survives a dropped line.
+    #[cfg(unix)]
+    Run(machines::RunArgs),
+    /// Give AI agents their own limited, expiring access.
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Agent(machines::AgentCmd),
+    /// Commands waiting for your approval on a machine.
+    #[cfg(unix)]
+    Approvals {
+        name: String,
+        #[command(flatten)]
+        home: machines::HomeArg,
+    },
+    /// Let one waiting command run.
+    #[cfg(unix)]
+    Approve {
+        name: String,
+        job: String,
+        /// Refuse it instead.
+        #[arg(long)]
+        deny: bool,
+        #[command(flatten)]
+        home: machines::HomeArg,
+    },
+    /// Offer your machines to an AI agent as MCP tools, over stdin and stdout.
+    #[cfg(unix)]
+    Mcp {
+        #[command(flatten)]
+        home: machines::HomeArg,
+    },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    MachineProxy {
+        name: String,
+        #[command(flatten)]
+        home: machines::HomeArg,
+    },
+    #[cfg(unix)]
+    #[command(subcommand, hide = true)]
+    Target(machines::TargetCmd),
     /// Create or inspect the tenant.
     #[command(subcommand)]
     Network(NetworkCmd),
@@ -615,6 +693,42 @@ fn main() {
     let json = cli.json;
     let cli_admin_dir = cli.admin_dir.clone();
     match cli.cmd {
+        #[cfg(unix)]
+        Cmd::Machine(cmd) => machines::machine(&a, cmd, json),
+        #[cfg(unix)]
+        Cmd::Open {
+            name,
+            account,
+            home,
+            command,
+        } => machines::open(&name, account.as_deref(), home.home, &command),
+        #[cfg(unix)]
+        Cmd::Cp { from, to, home } => machines::copy(&from, &to, home.home),
+        #[cfg(unix)]
+        Cmd::Forward {
+            target,
+            local,
+            home,
+        } => machines::forward(&target, local, home.home),
+        #[cfg(unix)]
+        Cmd::Run(args) => machines::run(args, json),
+        #[cfg(unix)]
+        Cmd::Agent(cmd) => machines::agent(&a, cmd, json),
+        #[cfg(unix)]
+        Cmd::Approvals { name, home } => machines::approvals(&name, home.home, json),
+        #[cfg(unix)]
+        Cmd::Approve {
+            name,
+            job,
+            deny,
+            home,
+        } => machines::approve(&a, &name, &job, deny, home.home),
+        #[cfg(unix)]
+        Cmd::Mcp { home } => machines::serve_mcp(home.home),
+        #[cfg(unix)]
+        Cmd::MachineProxy { name, home } => machines::proxy(&name, home.home),
+        #[cfg(unix)]
+        Cmd::Target(cmd) => machines::target(cmd),
         Cmd::Network(NetworkCmd::Init {
             dns_suffix,
             overlay,

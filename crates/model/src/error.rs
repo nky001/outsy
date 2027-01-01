@@ -44,6 +44,8 @@ pub enum Code {
     TrialDropped,
     /// A policy on trial still needs `keep` or `drop`.
     TrialUndecided,
+    /// A command waits for a person to approve it.
+    ApprovalPending,
 }
 
 impl Code {
@@ -68,6 +70,7 @@ impl Code {
             Code::Unsupported => "unsupported",
             Code::TrialDropped => "trial_dropped",
             Code::TrialUndecided => "trial_undecided",
+            Code::ApprovalPending => "approval_pending",
         }
     }
 
@@ -89,6 +92,7 @@ impl Code {
             Code::Unsupported => 18,
             Code::TrialDropped => 19,
             Code::TrialUndecided => 20,
+            Code::ApprovalPending => 21,
         }
     }
 }

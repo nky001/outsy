@@ -1,3 +1,17 @@
+## 0.5.0
+
+- **Machines without passwords.** `outsy machine add pi user@host` takes a machine you can already reach over SSH. `ssh` asks for the password that once, and Outsy never sees it. Afterwards `outsy open`, `run`, `cp` and `forward` reach it from other networks with no password. It needs no root there: Outsy runs as your user and passes connections to the machine's own SSH server, which accepts a certificate only over loopback.
+- **AI agents with their own identity.** `outsy agent add builder --on pi --for 7d` gives an agent its own key, only the machines you name, and an end date. It gets jobs, not a shell or port forwarding. `outsy agent stop` cuts it off. With `--confirm`, each command waits until you `outsy approve` it, and you sign exactly what will run.
+- **Jobs that survive a dropped line.** `outsy run --json` returns the exit code and bounded output. The same `--job` name never runs twice, and `--check` asks before acting. `outsy mcp` offers the same operations as MCP tools.
+- **Policies on trial.** `outsy policy publish --confirm 2m` tries the connections that work now, puts the change in force, tries them again, and keeps or drops it. With no verdict in time every node goes back on its own clock, even with the coordinator gone. Going back never returns access the change took away.
+- **Paths you must keep.** `outsy guard add --always` refuses to sign a change that cuts them off.
+- `outsy policy status` names the members that have not confirmed the held policy.
+- New exit codes: 19 trial dropped, 20 trial undecided, 21 waiting for approval.
+
+Upgrade the coordinator and every node before using `--confirm` or `guard add --always`: older versions cannot read a policy that uses them.
+
+Machines and agents are new, work on Linux only, and have been tested over loopback, not yet across real networks. The policy `machine add` signs lasts 30 days unless one you already hold sets another length: renew it with an operator key or publish again. An agent that may run commands as an account can do whatever that account can, so give it its own.
+
 ## 0.4.0
 
 - **Hybrid ECDSA and ML-DSA-65 device certificates.** On a hybrid network every certificate also carries an ML-DSA-65 key, vouched for by its issuer's ML-DSA key up to the root, and each TLS handshake is signed with both keys. Forging a device then needs a classical and a post-quantum break. A certificate with the second key must sign with both, so it cannot be stripped off. Members enrolled before move over at their next certificate check. `outsy network require-hybrid` makes every node refuse classical certificates and drop sessions that used one.
